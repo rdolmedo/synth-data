@@ -41,7 +41,7 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from common import BUNDLE, DISKCAP_DEFAULT, PI_CACHE, PI_RUNTIME_COMPAT, PROTOCOL, SEED_NAMESPACE, atomic, dp_rank, finish_env, now, parse_key, read, seed  # noqa: E402
 from common import DISKCAP_WORKER_DISK_MB, diskcap_cap_mb, diskcap_config, diskcap_one_per_worker  # noqa: E402,F401
-from queue_state import State  # noqa: E402
+from queue_state import PHASE_FILE, State  # noqa: E402
 import rawpack  # noqa: E402
 import serve_numerics  # noqa: E402
 from rawpack import locate  # noqa: E402
@@ -890,6 +890,12 @@ def _grading_pending(trial):
         return None
 
 
+# Pi errors the conversation itself causes (deterministic under a same-seed retry): HTTP 4xx other than 408 / 429
+# (e.g. the compact sticky proxy's 400 "Prompt exceeds the context window", a chat-template 400 on a model-emitted
+# history) and the context guard's 500 "Cannot render Pi context". They stay model outcomes (review of #622).
+MODEL_CAUSED_PI_ERROR = re.compile(r'^\s*4(?!08|29)\d\d\b|Cannot render Pi context', re.I)
+
+
 def classify(raw, returncode, stopped, harness='pi', *, agent_internet=True):
     """Outcome of one physical attempt from its Harbor trial directory. stopped: False, True (worker stopped) or
     'endpoint_moved' (the run's serving job moved and the attempt's endpoint is gone)."""
@@ -969,6 +975,14 @@ def classify(raw, returncode, stopped, harness='pi', *, agent_internet=True):
         # Every try of one model request outlived Pi's 30-min request timeout: a stalled or very slow server (cpu208,
         # 2026-11-01: 126 of 500 attempts), never seen on healthy serving.
         infra = 'pi_backend_timeout'
+    elif last and last.get('stopReason') == 'error' and not MODEL_CAUSED_PI_ERROR.search(error):
+        # Any other API error Pi gave up on after its own retries (e.g. '504 status code (no body)', m5ds-e75 11-25:
+        # 29/185 eval attempts and 265 synth traces under a ~1,000-session overload) also ended the session from the
+        # serving side: retried with the same seed, never the model's answer. The context and response-budget
+        # proxies end sessions with a normal (stop) terminal response, so their limits stay model outcomes; so do
+        # the deterministic, history-caused errors in MODEL_CAUSED_PI_ERROR (a retry would replay them 6 times and
+        # then drop the attempt from the score).
+        infra = 'pi_error_ended'
     if infra:
         return {**out, 'infrastructure_failure': True, 'infrastructure_reason': infra, 'pi_error': error[:500] or None}
     pending = _grading_pending(trials[0]) if reward is None else None
@@ -979,7 +993,7 @@ def classify(raw, returncode, stopped, harness='pi', *, agent_internet=True):
         out['score'] = 0.0
         out['unscored'] = True
     out['infrastructure_failure'] = False
-    if last and last.get('stopReason') == 'error':
+    if last and last.get('stopReason') == 'error':   # MODEL_CAUSED_PI_ERROR only (score.py n_pi_errors)
         out['pi_error'] = error[:500]
     return out
 
@@ -1110,7 +1124,9 @@ class Worker:
                   'PI_CONTEXT_POLICY': p['context_policy'], 'PI_RUNTIME_COMPAT_ARCHIVE': str(PI_RUNTIME_COMPAT),
                   'PI_CONT16K_CACHE': c.get('protocol', {}).get('pi_bundle_cache', str(PI_CACHE)), 'PI_KV_GATE': c.get('kv_gate', '0.80,0.72'), 'PI_GUARD_BOUND_SHORTCUT': '1',
                   'PI_GUARD_SUBMIT_AT_PI_CLAMP': '1', 'PI_HTTP_FORCE_CLOSE': '1', 'PI_KV_GATE_FILE': str(self.run / 'serve' / 'kv.json'),
-                  'PI_TAIL_CUT_FILE': str(self.cut_file(k))})
+                  'PI_TAIL_CUT_FILE': str(self.cut_file(k)),
+                  # tb_agents.harness_agents.write_phase: 'agent' / 'verifier' (run_item writes 'setup'); State.phase
+                  'PI_PHASE_FILE': str(self.run / 'attempts' / k / PHASE_FILE)})
         if self.INSTRUCTION_ARGV:   # tb_agents/harness_agents.py: "1" = the instruction as Pi's argument
             e['PI_INSTRUCTION_ARGV'] = '1'
         else:   # the worker's own environment never switches a stdin pipeline to the argument launch
@@ -1144,6 +1160,7 @@ class Worker:
         root = self.run / 'attempts' / k
         raw = root / 'raw'
         raw.mkdir(parents=True, exist_ok=True)
+        atomic(root / PHASE_FILE, {'phase': 'setup', 'at': time.time()})   # first: no stale marker of an earlier run
         single = SCRATCH / 'single' / k
         single.mkdir(parents=True, exist_ok=True)
         if not (single / task).exists():
@@ -1189,7 +1206,8 @@ class Worker:
                     # The run's serving job moved (e.g. 4B H100 -> B200 takeover, or a restart elsewhere): the agent
                     # keeps calling the old endpoint (Pi's proxy waits out a dead backend for 30 min). Two checks a
                     # minute apart that it refuses connections end the attempt for a same-seed retry.
-                    gone = gone + 1 if await asyncio.to_thread(self.endpoint_gone, endpoint) else 0
+                    gone = gone + 1 if (self.agent_may_call_model(k)
+                                        and await asyncio.to_thread(self.endpoint_gone, endpoint)) else 0
                     if gone >= 2:
                         log(f'{k}: endpoint {endpoint} gone (the run now serves at another endpoint); stopping')
                         stopped = 'endpoint_moved'
@@ -1221,12 +1239,21 @@ class Worker:
             if outcome['raw'].get('pack_error'):
                 log(f"{k}: raw/ kept loose: {outcome['raw']['pack_error']}")
         atomic(root / 'outcome.json', outcome)
+        atomic(root / PHASE_FILE, {'phase': 'done', 'at': time.time()})   # Harbor has exited (State.phase)
         if (self.state.q / 'done' / f'{k}.json').exists():
             log(f'{k}: already resolved by the stale-claim monitor; outcome kept in {root}/outcome.json only')
         else:
             self.state.finish(k, outcome)
         log(f"done {k}: score={outcome.get('score')} infra={outcome.get('infrastructure_reason')} "
             f"exc={outcome.get('exception_type')} {outcome['wall_sec']:.0f}s")
+
+    def agent_may_call_model(self, k):
+        """False once the attempt's agent loop has ended (phase marker 'verifier' / 'done', queue_state.State.phase):
+        the verifier needs no model, so a released or moved endpoint no longer ends the attempt as endpoint_moved"""
+        try:
+            return getattr(self.state, 'phase', lambda _k: None)(k) not in ('verifier', 'done')
+        except OSError:   # unreadable marker: as before (the check runs)
+            return True
 
     def cut_file(self, k):
         """Tail rule (EVAL_REQUESTS.md 10-18 ~09:55 UTC): orchestrate.py writes this marker; the agent then stops as its
@@ -1422,6 +1449,9 @@ def main():
     ap.add_argument('--run', required=True)
     ap.add_argument('--slots', type=int, default=32)
     a = ap.parse_args()
+    from shared import runpack
+    if runpack.is_packed(a.run):   # its queue and attempts are in _packed.zip (#706): nothing to claim
+        raise SystemExit(str(runpack.PackedRunError(a.run, 'a worker')))
 
     def stop(sig, frame):
         global STOP

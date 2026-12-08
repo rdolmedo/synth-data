@@ -661,3 +661,61 @@ def test_dead_lane_after_idle_exits_grows_back(tmp_path, monkeypatch):
     (run / 'STOP_WORKERS').write_text('')                 # stopped on purpose: never revived
     s = dsp.PiLane({'name': 'p', 'suite': 'tb21', 'run': str(run)}).snapshot(time.time())
     assert s['paused']
+
+
+def test_a_lane_whose_workers_have_room_does_not_grow(tmp_path, monkeypatch):
+    """#578 (m5dse-d768 AutomationBench): the budget is already held by another lane, so a freed slot is the only
+    credit a pi lane can get; its whole-budget shortfall (its longest-first share minus what it holds) is large, and it
+    used to grow although its live workers had free slots, so the new workers sat empty. With its workers below
+    GROW_FULL it does not grow; once its slots fill, it does. Real decide(), no shortfall forced."""
+    from aa_evals.common.dispatch.lane import Lane
+    from aa_evals.common.dispatch.test_dispatch import claim
+    d = tmp_path / 'disp'
+    dsp.main(['init', str(d), '--budget', '80', '--durations', str(table(tmp_path)), '--expect-lanes', '1'])
+    lane = Lane.open(d, 'hle', run=tmp_path / 'hlerun', start_poller=False)
+    lane.expect([(f'q3.r{i}', 'q3', 10) for i in range(160)])        # short single-turn items ...
+    lane.flush()
+    added = []
+    monkeypatch.setitem(sys.modules, 'aa_evals.common.pi_eval.run',
+                        types.SimpleNamespace(submit_workers=lambda r, cfg, n: added.append(n) or '99'))
+    monkeypatch.setattr(dsp, 'alive_worker_slots', lambda lane: 24)
+    monkeypatch.setattr(threading, 'Thread', SyncThread)
+    D = dsp.Dispatcher(d)
+    assert D.tick()['used'] == 80                                    # ... that already hold the whole budget
+    rec, order = pilane.plan(d, 'abrun', 'tb21', ['long'], 50)       # then a pi lane: longer items, its share > 24
+    run = fake_pi_run(tmp_path, order, slots=24)                   # one worker of 24 slots, 2 busy
+    jobs_json(run)
+    for t, a in order[:2]:
+        claim(run, f'{t}__a{a}__r0')
+    (run / 'control.json').write_text(json.dumps({'max_starts': 2}))
+    pilane.register(rec, run)
+    for _ in range(dsp.SCALE_TICKS + 3):
+        st = D.tick()
+    assert st['lanes']['abrun']['grant'] == 0 and added == [], (st['lanes']['abrun'], added)   # room: no growth
+    for t, a in order[2:24]:
+        claim(run, f'{t}__a{a}__r0')                                 # its 24 slots fill
+    (run / 'control.json').write_text(json.dumps({'max_starts': 24}))
+    for _ in range(dsp.SCALE_TICKS + 3):
+        D.tick()
+    assert added and added[0] >= 1, added                            # slots bind: it grows
+
+
+
+def test_an_endpoint_gone_lane_revives_only_with_a_live_server(tmp_path, monkeypatch):
+    # ab-decouple 11-28 (#692 review): workers that left because the server was gone must not be regrown while it is
+    # still gone (a fleet every ~70 min), only once the registry is alive again
+    d = tmp_path / 'disp'
+    dsp.main(['init', str(d), '--budget', '10', '--durations', str(table(tmp_path)), '--expect-lanes', '1'])
+    rec, order = pilane.plan(d, 'tb21run', 'tb21', ['long'], 2)
+    run = fake_pi_run(tmp_path, order, slots=2, claims=['long__a0__r0', 'long__a1__r0'])
+    jobs_json(run)
+    (run / 'workers' / 'w1.json').write_text(json.dumps({'heartbeat': iso(3600), 'exited': 'endpoint-gone'}))
+    (run / 'workers' / 'w2.json').write_text(json.dumps({'heartbeat': iso(3600), 'exited': 'endpoint-gone'}))
+    pilane.register(rec, run)
+    lane = dsp.PiLane({'name': 'p', 'suite': 'tb21', 'run': str(run)})
+    monkeypatch.setattr(dsp.PiLane, 'server_alive', lambda self: False)
+    s = lane.snapshot(time.time())
+    assert s['dead'] and not s['revivable']           # server still gone: stays dead, no new fleet
+    monkeypatch.setattr(dsp.PiLane, 'server_alive', lambda self: True)
+    s = lane.snapshot(time.time())
+    assert s['dead'] and s['revivable']               # server back: a worker comes back for the queued work

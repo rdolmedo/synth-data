@@ -136,10 +136,12 @@ def summarize(raw, record, campaign, kind, errors=None):
                 errors.append(f'{name}: {type(e).__name__}: {e}')
     export = read_export(record, errors)
     notices = finish_notices(raw, errors)
-    if notices is None and sessions and ((item.get('protocol') or {}).get('finish_notice')):
+    protocol = item.get('protocol') or {}
+    if notices is None and sessions and (protocol.get('finish_notice') or protocol.get('compaction')):
         # A v4 guard creates the map at startup, so an attempt run with the notice whose map is gone has lost it
         # (aa_evals finish_map: finish_notices_missing). Shipped as an entry without the map keys, the SFT splice
-        # drops the attempt ("unmapped") instead of training on a trace without the notices the model saw.
+        # drops the attempt ("unmapped") instead of training on a trace without the notices the model saw. The same
+        # for a capped-compaction attempt (#708): its guard creates the map too (the final-compaction text).
         notices = [dict(MISSING_NOTICE_MAP)]
     return {'id': raw.name, 'campaign': campaign['id'], 'teacher': campaign['teacher']['slug'], 'kind': kind,
             'task': item.get('task') or (record or {}).get('task'), 'attempt': item.get('attempt'),
@@ -347,7 +349,7 @@ def plan(root, kind, shard_size, only=None, campaign=None):
     raw_root = root / kind / 'raw'
     raws = sorted(str(p) for p in raw_root.iterdir() if p.is_dir()) if raw_root.exists() else []
     todo = [r for r in raws if Path(r).name not in index['attempts'] and (only is None or Path(r).name in only)]
-    records = {r['id']: r for r in (read(root / kind / 'manifest.json', {}) or {}).get('records', [])}
+    records = manifest_records(root, kind)
     first = max((int(k) for k in index['shards']), default=-1) + 1
     jobs = [(out, first + i, todo[o:o + shard_size], {Path(r).name: records.get(Path(r).name) for r in todo[o:o + shard_size]},
              campaign, kind) for i, o in enumerate(range(0, len(todo), shard_size))]
@@ -447,6 +449,22 @@ class Incomplete(RuntimeError):
                          f'shard or their directory (issues #166, #236), e.g. {shown}')
 
 
+def manifest_records(root, kind):
+    """{attempt id: its manifest record} of root/kind/manifest.json. A train record is one attempt (its own id). An eval
+    record is one (task, attempt) slot whose tries are `generations` (controller items, one attempt directory each);
+    a try's record is its `trajectory_export` (the train-style record: path, usable, finalized, native_sessions), or
+    None when it was never exported."""
+    out = {}
+    for r in (read(Path(root) / kind / 'manifest.json', {}) or {}).get('records', []):
+        if 'id' in r:
+            out[r['id']] = r
+            continue
+        for g in r.get('generations') or []:
+            if g.get('id'):
+                out[g['id']] = g.get('trajectory_export')
+    return out
+
+
 def usable(record):
     return bool(record and record.get('usable') and record.get('finalized'))
 
@@ -535,7 +553,7 @@ def read_attempts(root, kind='train', known=(), tasks=None, workers=8, chunk=256
     Attempts that are neither in the manifest nor in the index (running ones) are yielded as they read."""
     root, known = Path(root), set(known)
     campaign = read(root / 'ops' / 'campaign.json', {}) or {}
-    records = {r['id']: r for r in (read(root / kind / 'manifest.json', {}) or {}).get('records', [])}
+    records = manifest_records(root, kind)
     want = {i for i, r in records.items() if usable(r) and i not in known and (tasks is None or r.get('task') in tasks)}
     missing, done, recovered = {}, set(), 0
 

@@ -101,7 +101,7 @@ class Renderer:
         return enc
 
     def process(self, messages, tools=None, weights=None, max_len=None, check_prefix_turns=1, rng=None, cut_len=None,
-                max_trained_turn_tokens=None):
+                max_trained_turn_tokens=None, return_spans=False):
         """Return dict(ids, mask, n_full, n_turns, kept_turns, truncated, special_in_text) or dict(error=...).
 
         weights[i] (default: 1 for assistant, 0 otherwise) selects which assistant turns get loss;
@@ -111,6 +111,9 @@ class Renderer:
         max_trained_turn_tokens: a trained turn longer than this (its tokens after the generation prompt, <|im_end|>
         included) gets zero loss: a reply the eval's per-request cap would have cut (prepare.py load_t2). Counted in
         turns_over_cap_zeroed; a record left without a trained turn is an error.
+        return_spans: also return text (the full render), offs (per-token char offsets) and tok_spans ([(a, b, trained,
+        message index)] token ranges of the assistant turns, before any truncation), for callers that edit the mask
+        (e.g. sft/mixv2 budget-cut turns); write_dataset ignores them.
         """
         messages = self.normalize(messages)
         n = len(messages)
@@ -209,7 +212,8 @@ class Renderer:
                 min(check_prefix_turns, len(cand)), "history_retok_turns": retok,
                 "empty_reasoning_turns": sum(1 for m in messages if m["role"] == "assistant"
                                              and not (m.get("reasoning_content") or "").strip()),
-                **({"turns_over_cap_zeroed": over_cap} if max_trained_turn_tokens else {})}
+                **({"turns_over_cap_zeroed": over_cap} if max_trained_turn_tokens else {}),
+                **({"text": full, "offs": offs, "tok_spans": tok_spans} if return_spans else {})}
 
 
 def _first_tok_at(offs, c):
@@ -349,12 +353,13 @@ def publish(build, out):
         raise
 
 
-def write_dataset(out, records, results, pack_len, tokenizer, meta, seed=0, stage=None):
+def write_dataset(out, records, results, pack_len, tokenizer, meta, seed=0, stage=None, extra_files=None):
     """records[i]: dict(id, group, split, ...); results[i]: Renderer.process output (no error). stage: build dir root
     (default stage_root()); the dataset is built and verified there, then published to `out` (module docstring).
-    A failed build leaves no staging directory behind."""
+    extra_files: {name: text} written into the dataset before COMPLETE.json (e.g. the chat template it was rendered
+    with). A failed build leaves no staging directory behind."""
     try:
-        return _write_dataset(out, records, results, pack_len, tokenizer, meta, seed, stage)
+        return _write_dataset(out, records, results, pack_len, tokenizer, meta, seed, stage, extra_files)
     except BaseException:
         root = Path(stage).resolve() if stage else stage_root()
         if root is not None:
@@ -362,7 +367,7 @@ def write_dataset(out, records, results, pack_len, tokenizer, meta, seed=0, stag
         raise
 
 
-def _write_dataset(out, records, results, pack_len, tokenizer, meta, seed, stage):
+def _write_dataset(out, records, results, pack_len, tokenizer, meta, seed, stage, extra_files=None):
     t0 = time.time()
     final = Path(out)
     check_out(final)
@@ -458,6 +463,8 @@ def _write_dataset(out, records, results, pack_len, tokenizer, meta, seed, stage
     json.dump(stats, open(out / "stats.json", "w"), indent=1)
     lines = [f"# SFT data: {final}", ""] + [f"- {k}: {json.dumps(v)}" for k, v in stats.items()]
     (out / "report.md").write_text("\n".join(lines) + "\n")
+    for name, text in (extra_files or {}).items():
+        (out / name).write_text(text)
     built = time.time()
     done = json.dumps({"files": sorted([*(f.name for f in out.iterdir()), "COMPLETE.json"]), "tokens": int(n_tokens),
                        "records": len(records), "staged_in": str(root) if staged else None,

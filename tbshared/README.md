@@ -88,6 +88,17 @@ python -m tbshared.drift --fetch        # who is behind
   - floors per node from `condor_status` or saved snapshots, never guessed from host names;
   - `segment_cost` and `summarize`: job-h, GPU-h, unit-h, credits at floor and bid, use against request;
   - CLI: `python -m tbshared.ledger 'LOG_GLOB' --since ISO --until ISO --group node-kind,floor`.
+- `runpack.py` (#706): packed runs. The fastpack Level-2 format (`RUN/_packed.zip` + `.swepack.json` manifest,
+  `.swepack.done`, `_done.jsonl`; the 1,708 runs packed on 2026-12-01 and every new one), its packer (pack -> O_DIRECT
+  verify -> commit, rolled back on failure; `unpack` restores in place) and the reader API every reader of a run's
+  `attempts/` / `queue/` goes through: `RunTree(run)`, `glob`, `open` (binary, seekable: `tarfile` / `zipfile` work on
+  a member), `exists`, `read_json`, `open_tar`, `attempt_files(runs)`. A kept-loose file wins over its zip copy.
+  `refuse_packed(path, what)` names the unpack command (scorers, resumes, workers refuse packed runs). Automatic
+  packing: `on_finish(run)` (pi_eval's last worker, eval_q35's scorer) submits a 2-CPU job that waits until the run is
+  quiet, then packs it; opt out per run (`config.json` `"runpack": {"auto": false}`, launchers' `--no-auto-pack`), per
+  process (`RUNPACK_AUTO=0`) or everywhere at once (`/data/aai/tbench/shared/runpack/AUTO_OFF`). The sweeper
+  (`python -m tbshared.runpack sweep ROOTS --min-idle-hours N [--apply]`) packs finished runs the hook missed; neither
+  ever packs the GDPval leaderboard runs (`NEVER_PACK` = closematch.LEADERBOARD). Alias: `aa_evals/common/runpack.py`.
 - `pipeline_config.py` (1.5): reads the pipeline-local `tbshared/pipeline.json` (below).
 - `numerics.py`, `numerics_record.json`, `test_numerics.py` (1.6): the numerics guard (below).
 - `sync.py`, `drift.py`, `test_pin.py`: the tooling above.

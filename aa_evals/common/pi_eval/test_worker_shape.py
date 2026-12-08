@@ -102,6 +102,7 @@ def test_submitted_pi_workers_are_filled_where_free(tmp_path):
     ('m5l_critpt_t2fin', 'critpt_pi'), ('m5_critpt', 'critpt_pi'), ('gdpval_m5', 'gdpval_pi'),
     ('m5_automationbench', 'automationbench_pi'), ('m5l_automationbench_t2', 'automationbench_pi'),
     ('critpt', 'critpt_pi'), ('tb21', 'tb21'), ('m5l_tb_finish', 'tb21'), ('m5l2_gdpval_t2', 'gdpval_pi'),
+    ('m5ds_critpt', 'critpt_pi'), ('m5ds_tb', 'tb21'),   # m5ds runs pick their *_ds shapes only via --shape-key
     ('tbsci', None), ('other', None)])
 def test_derived_bench_names_take_their_base_suites_shape(bench, key):
     # #451 lesson 5: bench_shape() returned None for m5l_<suite>_t2 / _finish, so they got the 24-slot default

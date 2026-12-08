@@ -10,16 +10,21 @@ Typed non-regenerating grading-pending outcomes remain unscored and block primar
 ci95: 10,000-resample task bootstrap, seed 731.
 
   python -m aa_evals.common.pi_eval.score RUN
+
+A packed run (#706, tbshared/runpack.py) is never re-scored (refused with the unpack command: its attempts are in
+_packed.zip); rows() still reads it (its queue copied to scratch), for the importers (port.resolved).
 """
 from __future__ import annotations
 
 import json
+import os
 import re
 import sys
+import tempfile
 from collections import Counter, defaultdict
 from pathlib import Path
 
-from aa_evals.common import jsonl
+from aa_evals.common import jsonl, runpack
 from aa_evals.common.harbor_mswea.queue import atomic, now, read
 from aa_evals.common.harbor_mswea.score import aa_reference, bootstrap
 
@@ -79,10 +84,17 @@ def attempt_stats(rec: dict) -> dict:
 
 
 def rows(run: Path) -> list[dict]:
-    sys.path.insert(0, str(Path(read(run / 'config.json')['code']) / 'eval_q35'))
+    run = Path(run)
+    code = Path(read(run / 'config.json')['code'])
+    runpack.refuse_packed(code, f"importing the run's queue code ({code})")
+    sys.path.insert(0, str(code / 'eval_q35'))
     from queue_state import State   # eval_q35's queue (the run's frozen code)
-    st = State(run)
-    logical = st.logical()
+    if runpack.is_packed(run):   # a finished, packed run: its queue/ copied to scratch and read by the same State
+        with tempfile.TemporaryDirectory(prefix='pi-score-', dir=os.environ.get('_CONDOR_SCRATCH_DIR') or None) as tmp:
+            runpack.extract(run, tmp, ('queue/',))
+            logical = State(Path(tmp)).logical()
+    else:
+        logical = State(run).logical()
     out = []
     for (task, attempt), rec in sorted(logical.items()):
         if rec is None:
@@ -221,6 +233,8 @@ def summarize(run: Path, items: list[dict]) -> dict:
 
 def finalize(run) -> dict:
     run = Path(run)
+    # never rewrite items.jsonl / summary.json of a packed run (its summarize() would read an empty queue/done)
+    runpack.refuse_packed(run, 'scoring (items.jsonl / summary.json)')
     items = rows(run)
     atomic(run / 'items.jsonl', ''.join(json.dumps(r) + '\n' for r in items))
     s = summarize(run, items)

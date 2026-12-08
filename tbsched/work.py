@@ -23,6 +23,8 @@ import os
 from pathlib import Path
 import time
 
+from tbshared import runpack   # a finished run may be packed (#706)
+
 
 @dataclass(frozen=True)
 class Pending:
@@ -82,6 +84,8 @@ def pending(run: Path, worker_alive=None, now: float | None = None, stale_sec: f
     try:
         lines = (q / 'items.txt').read_text().splitlines()
     except OSError:
+        if runpack.is_packed(run):   # packed only once finished (#706): drained, not unknown (a release may proceed)
+            return Pending()
         return Pending(known=False)
     items = [key(p[0], int(p[1])) for p in (ln.split() for ln in lines) if len(p) >= 2]
     claims, done, retry = _names(q / 'claims'), _names(q / 'done', '.json'), _names(q / 'retry', '.json')

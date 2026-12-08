@@ -31,10 +31,10 @@ from __future__ import annotations
 import json
 from pathlib import Path
 import re
-import tarfile
 
 from tb_agents import jsonlog
 from tb_agents import response_budget as B
+from tbshared import runpack   # attempts of packed runs (#706) read from their _packed.zip
 
 WIRE = 'pi-cont16k/response-budget-wire.jsonl'
 # Harbor scrubs the agent's sensitive env values from the trial dir, but pi-cont16k/ (the wire log) sits outside it.
@@ -87,12 +87,12 @@ class Wire:
 
 
 def read_wire(path) -> Wire | None:
-    """The response-budget wire log of an attempt: `path` is its trial.tar.gz or the .jsonl itself. None if the
-    archive holds no (or more than one) wire log."""
+    """The response-budget wire log of an attempt: `path` is its trial.tar.gz or the .jsonl itself (loose, or inside
+    a packed run). None if the archive holds no (or more than one) wire log."""
     path = Path(path)
     if path.name.endswith('.jsonl'):
-        return Wire(path.read_bytes())
-    with tarfile.open(path) as tf:
+        return Wire(runpack.read_bytes(path))
+    with runpack.open_tar(path) as tf:
         names = [x for x in tf.getmembers() if x.name.endswith(WIRE)]
         if len(names) != 1:
             return None
@@ -179,7 +179,7 @@ def attempt_record(tar, base: dict, src: dict | None = None) -> dict:
     one bad attempt never sinks a build."""
     try:
         att = Path(tar).parent
-        outcome = json.loads((att / 'outcome.json').read_text()) if (att / 'outcome.json').exists() else {}
+        outcome = json.loads(runpack.read_bytes(att / 'outcome.json')) if runpack.exists(att / 'outcome.json') else {}
         if outcome.get('infrastructure_failure'):
             return {**base, 'drop': 'infrastructure_failure'}
         r = {**base, **pi_record(read_wire(tar), src)}

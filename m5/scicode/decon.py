@@ -139,7 +139,7 @@ def retrieve(a):
         embed = np.zeros_like(full)
     else:
         from sentence_transformers import SentenceTransformer
-        model = SentenceTransformer('BAAI/bge-small-en-v1.5', device='cpu')
+        model = SentenceTransformer('/data/aai/m5/hle/models/bge-small-en-v1.5', device='cpu')   # local copy of BAAI/bge-small-en-v1.5 (jobs are offline)
         E = model.encode(texts, batch_size=64, normalize_embeddings=True, show_progress_bar=False)
         embed = E[:len(tids)] @ E[len(tids):].T
     sig = {'full': full, 'steps': steps, 'scaffold': scaffold, 'embed': embed}

@@ -249,3 +249,84 @@ def test_a_lazy_lane_whose_first_submission_keeps_failing_does_not_reserve_again
     for _ in range(3):
         st = D.tick()
     assert lane.credit <= dsp.LAZY_PROBE_SLOTS                   # only the probe slot until it starts something
+
+
+def test_the_first_fleet_is_sized_to_the_first_grant(tmp_path, monkeypatch):
+    """#578: a lazy lane's first fleet is ceil(credit held / slots) workers, at most its worker.n: a lane whose first
+    grant is small (AutomationBench at an SFT eval's launch got 2 credits for 6 x 24 configured slots) starts what that
+    credit needs, not an idle fleet (growth adds workers once it is slot-bound); a grant covering its reserve still
+    starts the full worker.n."""
+    for budget, slots, want in ((3, 4, 1), (6, 4, 2), (20, 2, 3)):   # 8 attempts; reserve = 3 workers x slots
+        (tmp_path / f'b{budget}').mkdir()
+        d, added = setup(tmp_path / f'b{budget}', monkeypatch, budget=budget)
+        lazy_run(tmp_path / f'b{budget}', d, name='lazyrun', workers=3, slots=slots)
+        st = dsp.Dispatcher(d).tick()
+        g = st['lanes']['lazyrun']['grant']
+        assert g == min(budget, 3 * slots, 8), (budget, g)
+        assert added == [('lazyrun', want)], (budget, added)
+
+
+def _busy_and_lazy(tmp_path, d, busy_claims, lazy_attempts):
+    from aa_evals.common.dispatch.test_dispatch import claim
+    rec, order = pilane.plan(d, 'busyrun', 'tb21', ['long'], busy_claims)
+    brun = fake_pi_run(tmp_path, order, slots=16, name='busyrun')
+    jobs_json(brun)
+    pilane.hold(brun)
+    pilane.register(rec, brun)
+    for t, a in order:
+        claim(brun, f'{t}__a{a}__r0')
+    (brun / 'control.json').write_text(json.dumps({'max_starts': busy_claims}))
+    rec, lorder = pilane.plan(d, 'lazyrun', 'tb21', ['mid'], lazy_attempts)
+    run = fake_pi_run(tmp_path, lorder, slots=4, name='lazyrun')
+    (run / 'workers' / 'w1.json').unlink()
+    (run / 'config.json').write_text(json.dumps({'worker': {'slots': 4, 'n': 4}, 'lazy_workers': True}))
+    pilane.hold(run)
+    pilane.register(rec, run)
+    return brun, order, run
+
+
+def _finish(run, order):
+    for t, a in order:
+        (run / 'queue' / 'done' / f'{t}__a{a}__r0.json').write_text(json.dumps(
+            {'wall_sec': 100, 'finished_at': q35_now(), 'infrastructure_failure': False, 'score': 1.0}))
+
+
+def test_without_autoscale_the_first_fleet_stays_worker_n(tmp_path, monkeypatch):
+    """Review #596: without pi_autoscale there is no growth, so a lazy lane's first fleet is its full worker.n."""
+    d = tmp_path / 'disp'
+    dsp.main(['init', str(d), '--budget', '20', '--durations', str(table(tmp_path)), '--expect-lanes', '2',
+              '--no-pi-autoscale'])
+    added = []
+
+    def submit(run, cfg, n):
+        added.append((run.name, n))
+        jobs_json(run, age=0)
+        return '99'
+    monkeypatch.setitem(sys.modules, 'aa_evals.common.pi_eval.run', types.SimpleNamespace(submit_workers=submit))
+    monkeypatch.setattr(threading, 'Thread', SyncThread)
+    monkeypatch.setattr(dsp, 'alive_worker_slots', lambda lane: 0)
+    _busy_and_lazy(tmp_path, d, 18, 40)
+    dsp.Dispatcher(d).tick()                                     # first grant: 2 of the 20
+    assert added == [('lazyrun', 4)]
+
+
+def test_credit_during_a_slow_first_submission_stays_within_its_fleet(tmp_path, monkeypatch):
+    """Review #596: credit granted while the first submission is still running (a slow schedd) is capped at the fleet
+    being submitted (its reserve shrinks to first_k x slots), so no budget is held that its workers cannot run."""
+    d, added = setup(tmp_path, monkeypatch, budget=20, expect=2)
+    deferred = []
+    monkeypatch.setattr(threading, 'Thread', lambda target, args, daemon: types.SimpleNamespace(
+        start=lambda: deferred.append((target, args))))         # the submission is still running
+    brun, border, run = _busy_and_lazy(tmp_path, d, 14, 40)
+    D = dsp.Dispatcher(d)
+    D.tick()
+    lz = next(lane for name, lane in D.lanes.items() if name.startswith('lazyrun'))
+    k = lz.first_k
+    assert k < 4 and lz.credit <= k * 4                          # sized to its first grant
+    _finish(brun, border)                                        # the busy lane frees 14 slots meanwhile
+    for _ in range(3):
+        D.tick()
+    assert lz.credit <= k * 4, (lz.credit, k)                    # nothing granted beyond the fleet being submitted
+    target, args = deferred.pop(0)
+    target(*args)
+    assert added == [('lazyrun', k)]

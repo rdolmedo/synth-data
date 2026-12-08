@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import subprocess
 import threading
+import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -516,6 +517,75 @@ def test_owned_endpoint_rotation_keeps_exact_guard_and_history(tmp_path, monkeyp
     assert json.loads((tmp_path/'context-limit.jsonl').read_text())['sft_loss_weight'] == 0
 
 
+
+@contextlib.contextmanager
+def vanishing_backend(count=1000):
+    """Answers /tokenize, then drops every generation request without a response (a server going away)."""
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            payload = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+            if self.path == '/tokenize':
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.end_headers()
+                self.wfile.write(json.dumps({'count': count}).encode())
+                return
+            self.close_connection = True   # no status line: the client sees the server disconnect
+            assert payload
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f'http://127.0.0.1:{server.server_port}/v1'
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+
+def post_status(url, payload):
+    try:
+        return 200, post(url, payload)
+    except urllib.error.HTTPError as e:
+        return e.code, e.read()
+
+
+def test_unreachable_endpoint_is_a_503_then_the_session_follows_the_endpoint_file(tmp_path, monkeypatch):
+    """synth [serving] external: a pool member stops mid-session. With an endpoint file the guard answers 503 (the
+    continuation proxy holds and retries it) instead of an unhandled exception (a 500 that ends Pi), and the retry goes
+    wherever the file now points, history intact. Without an endpoint file the old behaviour stays (a 500)."""
+    for key in ('PI_CONTEXT_WINDOW', 'PI_CONTEXT', 'PI_CONTEXT_PROXY', 'MAX_LEN'):
+        monkeypatch.delenv(key, raising=False)
+    payload = {'model': 'test', 'messages': [{'role': 'user', 'content': 'task'}], 'max_tokens': 100, 'stream': True}
+    with vanishing_backend() as gone, backend(1000) as (live, live_requests, _):
+        endpoint = tmp_path / 'endpoint.txt'
+        endpoint.write_text(gone + '\n')
+        process, proxy = start_context_guard(gone, tmp_path, backend_file=endpoint)
+        try:
+            status, body = post_status(proxy, payload)
+            assert status == 503 and b'unreachable' in body
+            endpoint.write_text(live + '\n')
+            status, body = post_status(proxy, payload)
+        finally:
+            process.terminate()
+            process.wait(timeout=10)
+        assert status == 200 and live_requests and live_requests[0]['messages'] == payload['messages']
+        events = [json.loads(x) for x in (tmp_path / 'backend-transitions.jsonl').read_text().splitlines()]
+        assert events[0]['event'] == 'unreachable' and events[0]['backend'] == gone.removesuffix('/v1')
+        assert events[-1]['backend'] == live.removesuffix('/v1')
+        fixed = tmp_path / 'fixed'
+        fixed.mkdir()
+        process, proxy = start_context_guard(gone, fixed)
+        try:
+            assert post_status(proxy, payload)[0] == 500
+        finally:
+            process.terminate()
+            process.wait(timeout=10)
+
 @pytest.mark.parametrize('count,cap', [(128001, 16384), (131999, 16384), (130000, 512)])
 def test_exhausted_pi_budget_submits_even_with_configured_turn_cap(count, cap, tmp_path, monkeypatch):
     for key in ('PI_CONTEXT_WINDOW', 'PI_CONTEXT', 'PI_CONTEXT_PROXY', 'MAX_LEN'):
@@ -674,3 +744,416 @@ def test_bound_shortcut_yields_to_exact_count_options(tmp_path, monkeypatch):
                      'max_tokens': 16384, 'stream': True})
     assert len(tokenizations) == 2 and len(requests) == 2
     assert json.loads(state.read_text())['turns'] == 2
+
+
+# ---------------------------------------------------------------- #708 capped compaction (DeepSWE-style synthesis)
+# Windows 1 and 2 without a finish notice (a full window -> Pi compacts); from the 2nd compaction on the final text is
+# joined to Pi's summary message, the v4 notice applies unchanged, the window ends the attempt and no 3rd compaction
+# happens. Guard units with a fake backend, then the real Pi CLI compacting twice against it.
+import re  # noqa: E402
+import urllib.error  # noqa: E402
+
+from tb_agents.pi_context_limit import (COMPACTION_OVERFLOW_TEXT, COMPACTION_POLICY, COMPACTION_REFUSED_TEXT,  # noqa: E402
+                                        COMPACTION_SUMMARY_PREFIX, COMPACTION_SUMMARY_SUFFIX, FINAL_COMPACTION_TEXT,
+                                        SUMMARY_SYSTEM_PREFIX, capped_settings, compaction_record, compaction_settings,
+                                        compaction_summary, is_summary_request)
+
+CAPPED_ENV = ('PI_CONTEXT_POLICY', 'PI_MAX_COMPACTIONS', 'PI_FINAL_COMPACTION_TEXT', 'PI_COMPACTION_RESERVE',
+              'PI_COMPACTION_KEEP_RECENT', 'PI_SUMMARY_MAX_TOKENS')
+TOOLS = [{'type': 'function', 'function': {'name': 'bash', 'parameters': {}}}]
+
+
+@pytest.fixture(autouse=True)
+def _no_compaction_env(monkeypatch):
+    for key in CAPPED_ENV:
+        monkeypatch.delenv(key, raising=False)
+
+
+def _capped_env(monkeypatch, reserve=16384, summary_max=16384, notice=True):
+    monkeypatch.setenv('PI_CONTEXT_POLICY', 'compact_capped')
+    monkeypatch.setenv('PI_MAX_COMPACTIONS', '2')
+    monkeypatch.setenv('PI_COMPACTION_RESERVE', str(reserve))
+    monkeypatch.setenv('PI_SUMMARY_MAX_TOKENS', str(summary_max))
+    if notice:
+        _sticky_env(monkeypatch)
+
+
+def _summary_msg(text):
+    return {'role': 'user', 'content': [{'type': 'text', 'text': COMPACTION_SUMMARY_PREFIX + text + COMPACTION_SUMMARY_SUFFIX}]}
+
+
+def _summary_request(previous=None, prefix='<conversation>\n'):
+    text = prefix + '[User]: task\n</conversation>\n\n' + (f'<previous-summary>\n{previous}\n</previous-summary>\n\n'
+                                                            if previous else '') + 'The messages above ...'
+    return {'model': 'test', 'stream': True, 'max_tokens': 13107,
+            'messages': [{'role': 'system', 'content': SUMMARY_SYSTEM_PREFIX + ' Your task is to read ...'},
+                         {'role': 'user', 'content': [{'type': 'text', 'text': text}]}]}
+
+
+def _agent(messages, max_tokens=16384):
+    return {'model': 'test', 'stream': True, 'max_tokens': max_tokens, 'tools': TOOLS, 'messages': messages}
+
+
+def post_status(url, payload):
+    try:
+        return 200, post(url, payload)
+    except urllib.error.HTTPError as error:
+        return error.code, error.read()
+
+
+@contextlib.contextmanager
+def capped_backend(count):
+    """/tokenize -> count(payload); chat: a summary request gets a short summary (stop), an agent turn reasoning
+    (length), both reporting the counted prompt as usage."""
+    requests, tokenizations = [], []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            payload = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+            if self.path == '/tokenize':
+                tokenizations.append(payload)
+                body = json.dumps({'count': count(payload)}).encode()
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            requests.append(payload)
+            cap = payload.get('max_tokens', payload.get('max_completion_tokens'))
+            summary = is_summary_request(payload)
+            delta = {'content': f'## Goal\nsummary {len(requests)}'} if summary else {'reasoning_content': 'r' * 40}
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/event-stream')
+            self.end_headers()
+            for chunk in [{'choices': [{'index': 0, 'delta': delta, 'finish_reason': None}]},
+                          {'choices': [{'index': 0, 'delta': {}, 'finish_reason': 'stop' if summary else 'length'}]},
+                          {'choices': [], 'usage': {'prompt_tokens': 1000, 'completion_tokens': 10 if summary else cap}}]:
+                self.wfile.write(('data: ' + json.dumps(chunk) + '\n\n').encode())
+            self.wfile.write(b'data: [DONE]\n\n')
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f'http://127.0.0.1:{server.server_port}/v1', requests, tokenizations
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+
+def test_compaction_settings_and_helpers():
+    assert compaction_settings({}) is None and compaction_settings({'PI_CONTEXT_POLICY': 'compact'}) is None
+    s = compaction_settings({'PI_CONTEXT_POLICY': 'compact_capped'})
+    assert s == {'max': 2, 'final_text': FINAL_COMPACTION_TEXT, 'reserve_tokens': 16384, 'keep_recent_tokens': 20000,
+                 'summary_max_tokens': 16384}
+    assert FINAL_COMPACTION_TEXT == 'This is your final compaction, please finish now'
+    assert compaction_record(s)['policy'] == COMPACTION_POLICY
+    assert capped_settings(s)['compaction'] == {'enabled': True, 'reserveTokens': 16384, 'keepRecentTokens': 20000}
+    with pytest.raises(ValueError):
+        compaction_settings({'PI_CONTEXT_POLICY': 'compact_capped', 'PI_COMPACTION_RESERVE': '100'})
+    with pytest.raises(ValueError):
+        compaction_settings({'PI_CONTEXT_POLICY': 'compact_capped', 'PI_MAX_COMPACTIONS': '0'})
+    assert is_summary_request(_summary_request()) and is_summary_request(_summary_request(prefix='# Conversation\n'))
+    assert not is_summary_request(_agent([{'role': 'system', 'content': 's'}, {'role': 'user', 'content': 't'}]))
+    assert not is_summary_request({'messages': [{'role': 'user', 'content': 'q'}]})   # a plain request (no tools)
+    msgs = [{'role': 'system', 'content': 's'}, _summary_msg('S1'), {'role': 'user', 'content': 'x'}]
+    assert compaction_summary(msgs) == {'index': 1, 'sha256': notice_base_sha256(msgs[1]['content'])}
+    assert compaction_summary(msgs[:1] + msgs[2:]) is None
+    assert compaction_summary([{'role': 'system', 'content': 's'}, {'role': 'user', 'content': 'x'}, msgs[1]]) is None
+
+
+def test_compaction_answers_are_worded_for_pi():
+    """No digits (Pi retries any error text with a bare 500, 429, ...); the overflow answer matches Pi's overflow
+    pattern (compact and retry), the refusal neither it nor a transient one (the summary fails at once)."""
+    for text in (COMPACTION_OVERFLOW_TEXT, COMPACTION_REFUSED_TEXT):
+        assert not re.search(r'\d', text)
+        assert not re.search(r'overloaded|rate.?limit|too many requests|service.?unavailable|server.?error|'
+                             r'internal.?error|network.?error|connection|provider.?returned', text, re.I)
+    assert re.search(r'exceeds the context window', COMPACTION_OVERFLOW_TEXT, re.I)
+    assert not re.search(r'context window|prompt (?:is )?too long|too many tokens|context[_ ]length', COMPACTION_REFUSED_TEXT, re.I)
+
+
+def test_guard_capped_compaction_windows(tmp_path, monkeypatch):
+    """The guard's whole capped-compaction protocol on hand-made Pi requests (window 131,072, v4 40000:16384)."""
+    _capped_env(monkeypatch)
+    W = 131072
+    counts = {}
+
+    def count(p):
+        return counts.get(len(p['messages']), 1000) if not is_summary_request(p) else 50000
+
+    base = [{'role': 'system', 'content': 'sys'}, {'role': 'user', 'content': [{'type': 'text', 'text': 'task'}]}]
+    turn = lambda k: [{'role': 'assistant', 'content': None, 'reasoning_content': f'r{k}'},   # noqa: E731
+                      {'role': 'user', 'content': [{'type': 'text', 'text': CONT}]}]
+    w2 = [base[0], _summary_msg('S1'), *turn(10)]
+    w3 = [base[0], _summary_msg('S2'), *turn(20)]
+    with capped_backend(count) as (url, requests, tokenizations), guard(url, tmp_path, monkeypatch, window=W) as proxy:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(proxy + '/__pi_guard_health', timeout=5) as r:
+            health = json.loads(r.read())
+        # window 1: inside warn_at, but no notice and no clamp before the final window
+        counts[4] = W - 30000
+        assert post_status(proxy, _agent(base + turn(0)))[0] == 200
+        assert requests[-1]['max_tokens'] == 16384 and requests[-1]['messages'] == base + turn(0)
+        # a full window (below Pi's reserve) and an exhausted Pi budget: overflow answers, no inference
+        counts[6] = W - 10000
+        status, body = post_status(proxy, _agent(base + turn(0) + turn(1)))
+        assert status == 400 and COMPACTION_OVERFLOW_TEXT in body.decode() and len(requests) == 1
+        assert post_status(proxy, _agent(base + turn(0) + turn(1), max_tokens=1))[0] == 400 and len(requests) == 1
+        # the summary request: forwarded untouched but for its budget (window - prompt, at most 16,384)
+        assert post_status(proxy, _summary_request())[0] == 200
+        assert requests[-1]['max_tokens'] == 16384 and requests[-1]['messages'] == _summary_request()['messages']
+        # window 2: Pi's summary at index 1; still no notice
+        counts[4] = W - 30000
+        assert post_status(proxy, _agent(w2))[0] == 200
+        assert requests[-1]['messages'] == w2 and requests[-1]['max_tokens'] == 16384
+        assert post_status(proxy, _summary_request('S1'))[0] == 200
+        # window 3 (final): the final text on the summary message, the v4 notice on the trailing message
+        assert post_status(proxy, _agent(w3))[0] == 200
+        first = requests[-1]['messages']
+        assert first[1]['content'] == w3[1]['content'] + [{'type': 'text', 'text': FINAL_COMPACTION_TEXT}]
+        assert first[-1]['content'][-1]['text'].startswith('[Harness notice]') and requests[-1]['max_tokens'] == 30000 - 16384
+        counts[6] = W - 18000   # the final turn
+        w3b = w3 + turn(21)
+        assert post_status(proxy, _agent(w3b))[0] == 200
+        second = requests[-1]['messages']
+        assert second[:4] == first, 'append-only: final text and the earlier notice re-joined'
+        assert 'final turn' in second[-1]['content'][-1]['text']
+        # no third compaction: the summary request is refused without inference
+        n = len(requests)
+        status, body = post_status(proxy, _summary_request('S2'))
+        assert status == 400 and COMPACTION_REFUSED_TEXT in body.decode() and len(requests) == n
+        # the window ends the attempt as in the submit protocol
+        counts[8] = W - 100
+        result = post_status(proxy, _agent(w3b + turn(22)))[1].decode()
+        assert CAP_MARK in result and len(requests) == n
+    assert health['compaction']['max'] == 2 and health['policy'] == STICKY_POLICY
+    log = [json.loads(x) for x in (tmp_path / 'compactions.jsonl').read_text().splitlines()]
+    assert [x['event'] for x in log] == ['overflow', 'overflow', 'summary_request', 'compaction', 'summary_request',
+                                         'compaction', 'summary_refused']
+    assert [x['reason'] for x in log if x['event'] == 'overflow'] == ['window_full', 'pi_output_budget']
+    assert [x['window'] for x in log if x['event'] == 'compaction'] == [2, 3]
+    assert log[2]['finish_reason'] == 'stop' and log[2]['max_tokens'] == 16384 and log[2]['requested_max_tokens'] == 13107
+    notices = [json.loads(x) for x in (tmp_path / 'finish-notices.jsonl').read_text().splitlines()]
+    assert [x['notice'] for x in notices] == ['final_compaction', 'warn', 'final']
+    assert all(x['window'] == 3 and x['compactions'] == 2 for x in notices)
+    assert notices[0]['index'] == 1 and notices[0]['base_sha256'] == notice_base_sha256(w3[1]['content'])
+    assert notices[0]['policy'] == COMPACTION_POLICY and notices[1]['policy'] == STICKY_POLICY
+    # splicing the window-3 map into Pi's own last request gives what the model saw
+    assert _splice(w3b, notices) == second
+    limit = json.loads((tmp_path / 'context-limit.jsonl').read_text())
+    assert (limit['window'], limit['compactions']) == (3, 2)
+
+
+def test_guard_capped_summary_budget_and_pending(tmp_path, monkeypatch):
+    """A summary near the window gets what is left; two compactions without an agent turn between them cannot both
+    pass before the guard has counted the first (the second history summary is refused at max - 1)."""
+    _capped_env(monkeypatch, notice=False)
+    monkeypatch.setenv('PI_MAX_COMPACTIONS', '1')
+    with capped_backend(lambda p: 131072 - 9000) as (url, requests, _), guard(url, tmp_path, monkeypatch, window=131072) as proxy:
+        assert post_status(proxy, _summary_request())[0] == 200
+        assert requests[-1]['max_tokens'] == 9000
+        assert post_status(proxy, _summary_request(prefix='# Conversation\n'))[0] == 200   # the same split turn
+        assert post_status(proxy, _summary_request())[0] == 400                            # a second compaction
+    events = [json.loads(x)['event'] for x in (tmp_path / 'compactions.jsonl').read_text().splitlines()]
+    assert events == ['summary_request', 'summary_request', 'summary_refused']
+    assert (tmp_path / 'finish-notices.jsonl').read_text() == ''   # created at startup (the final text's map)
+
+
+def test_guard_counts_compactions_pi_made_before_its_next_turn(tmp_path, monkeypatch):
+    """Pi compacts twice before its next agent turn (the kept context alone above its threshold: small windows such
+    as the 32,768-token smokes) with prefix-only summaries: the guard sees one new summary message but counts both,
+    so the final window starts there and a third compaction is refused."""
+    _capped_env(monkeypatch)
+    W = 131072
+    w = [{'role': 'system', 'content': 'sys'}, _summary_msg('S2'), {'role': 'user', 'content': [{'type': 'text', 'text': CONT}]}]
+    with capped_backend(lambda p: W - 30000) as (url, requests, _), guard(url, tmp_path, monkeypatch, window=W) as proxy:
+        assert post_status(proxy, _summary_request(prefix='# Conversation\n'))[0] == 200   # compaction 1
+        assert post_status(proxy, _summary_request(prefix='# Conversation\n'))[0] == 200   # compaction 2
+        assert post_status(proxy, _summary_request())[0] == 400                            # a third: refused
+        assert post_status(proxy, _agent(w))[0] == 200
+        sent = requests[-1]['messages']
+        assert post_status(proxy, _summary_request())[0] == 400
+    assert sent[1]['content'][-1]['text'] == FINAL_COMPACTION_TEXT and '[Harness notice]' in json.dumps(sent[-1])
+    log = [json.loads(x) for x in (tmp_path / 'compactions.jsonl').read_text().splitlines()]
+    assert [x['event'] for x in log] == ['summary_request', 'summary_request', 'summary_refused', 'compaction',
+                                         'summary_refused']
+    assert (log[3]['compactions'], log[3]['summaries'], log[3]['window']) == (2, 2, 3)
+
+
+def test_guard_forgets_a_compaction_pi_did_not_apply(tmp_path, monkeypatch):
+    """A summary that succeeded but whose compaction Pi did not apply (its split turn's prefix failed, or Pi gave
+    up) is not counted: the next agent turn carries no new summary."""
+    _capped_env(monkeypatch, notice=False)
+    base = [{'role': 'system', 'content': 'sys'}, {'role': 'user', 'content': [{'type': 'text', 'text': 'task'}]}]
+    with capped_backend(lambda p: 1000) as (url, requests, _), guard(url, tmp_path, monkeypatch, window=131072) as proxy:
+        for _ in range(3):   # three rounds of a summary followed by an unchanged agent turn: never refused
+            assert post_status(proxy, _summary_request())[0] == 200
+            assert post_status(proxy, _agent(base))[0] == 200
+    assert all(x['event'] == 'summary_request' for x in
+               map(json.loads, (tmp_path / 'compactions.jsonl').read_text().splitlines()))
+
+
+def test_guard_without_capped_env_passes_summaries_and_keeps_v4(tmp_path, monkeypatch):
+    """The submit protocol is unchanged: no compaction state, no compactions.jsonl, summaries are ordinary requests."""
+    _sticky_env(monkeypatch)
+    with capped_backend(lambda p: 131072 - 30000) as (url, requests, _), guard(url, tmp_path, monkeypatch, window=131072) as proxy:
+        post(proxy, _agent([{'role': 'system', 'content': 's'}, _summary_msg('S1'), {'role': 'user', 'content': 'x'}]))
+    assert requests[0]['messages'][1] == _summary_msg('S1')
+    assert requests[0]['messages'][-1]['content'].startswith('x\n\n[Harness notice]')
+    assert not (tmp_path / 'compactions.jsonl').exists()
+
+
+@contextlib.contextmanager
+def counting_backend(tools=False):
+    """A fake model whose /tokenize and usage both count chars / 4 of the messages (content + reasoning), so Pi's own
+    estimate and the guard's exact count agree; agent turns are reasoning cut at their cap (length), or with tools a
+    full turn of reasoning and a bash call (Pi runs it); summary requests a short summary (stop)."""
+    requests = []
+
+    def count(payload):
+        return sum(len(notice_base_text(m.get('content'))) + len(m.get('reasoning_content') or '')
+                   for m in payload['messages']) // 4
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            payload = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+            if self.path == '/tokenize':
+                body = json.dumps({'count': count(payload)}).encode()
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            requests.append(payload)
+            cap = payload.get('max_tokens', payload.get('max_completion_tokens'))
+            summary = is_summary_request(payload)
+            n = sum(is_summary_request(r) for r in requests)
+            delta = ({'content': f'## Goal\nmock summary number {n}'} if summary
+                     else {'reasoning_content': 'r' * (cap * 4)})
+            finish = 'stop' if summary else 'length'
+            if tools and not summary:
+                k = len(requests)
+                delta['tool_calls'] = [{'index': 0, 'id': f'call{k}', 'type': 'function',
+                                        'function': {'name': 'bash', 'arguments': json.dumps({'command': f'echo {k}'})}}]
+                finish = 'tool_calls'
+            usage = {'prompt_tokens': count(payload), 'completion_tokens': 12 if summary else cap}
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/event-stream')
+            self.end_headers()
+            for chunk in [{'choices': [{'index': 0, 'delta': delta, 'finish_reason': None}]},
+                          {'choices': [{'index': 0, 'delta': {}, 'finish_reason': finish}]},
+                          {'choices': [], 'usage': usage}]:
+                self.wfile.write(('data: ' + json.dumps(chunk) + '\n\n').encode())
+            self.wfile.write(b'data: [DONE]\n\n')
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f'http://127.0.0.1:{server.server_port}/v1', requests
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+
+@pytest.mark.parametrize('trigger', ['threshold', 'overflow', 'overflow-tools'])
+def test_real_pi_compacts_twice_then_finishes_in_the_third_window(trigger, runtime, tmp_path, monkeypatch):
+    """The pinned Pi CLI, with Pi's auto-compaction on (capped_settings), against the guard: two compactions, then the
+    final window with the final text and the v4 notices, ended by the window; Pi's attempts at a third compaction are
+    refused. threshold: Pi's own reserve triggers each compaction (the guard's equals it, as in production); overflow:
+    the guard's reserve is larger, so its overflow answer triggers them (Pi's compact-and-retry recovery)."""
+    node, bundle = runtime
+    window, pi_reserve, keep = 40000, 6144, 4096
+    _capped_env(monkeypatch, reserve=pi_reserve if trigger == 'threshold' else 9000, summary_max=8192, notice=False)
+    tools = trigger.endswith('-tools')   # full turns with a bash call (Pi runs it), else reasoning cut at the cap
+    monkeypatch.setenv('PI_FINISH_WARN_AT', '16000')
+    monkeypatch.setenv('PI_FINISH_RESERVE', '4096')
+    monkeypatch.setenv('PI_FINISH_STICKY', '1')
+    config = tmp_path / 'home/.pi/agent'
+    config.mkdir(parents=True)
+    (config / 'settings.json').write_text(json.dumps(capped_settings({'reserve_tokens': pi_reserve,
+                                                                       'keep_recent_tokens': keep})))
+    session = tmp_path / 'session.jsonl'
+    with counting_backend(tools) as (url, requests), guard(url, tmp_path, monkeypatch, window=window) as proxy:
+        (config / 'models.json').write_text(json.dumps({'providers': {'mock': {
+            'baseUrl': proxy + '/v1', 'api': 'openai-completions', 'apiKey': 'mock',
+            'models': [{'id': 'test', 'name': 'test', 'reasoning': True, 'input': ['text'],
+                        'contextWindow': window, 'maxTokens': 4096,
+                        'cost': {'input': 0, 'output': 0, 'cacheRead': 0, 'cacheWrite': 0}}],
+            'compat': {'supportsDeveloperRole': False}}}}))
+        process = subprocess.run([str(node), str(bundle / 'cli.js'), '--print', '--mode', 'json',
+            '--provider', 'mock', '--model', 'test', '--thinking', 'high', '--no-extensions',
+            '--no-skills', '--no-prompt-templates', '--session', str(session), '--', 'Solve this mock task.'],
+            env={**{k: v for k, v in os.environ.items() if not k.lower().endswith('_proxy')},
+                 'HOME': str(config.parents[1]), 'PI_CODING_AGENT_DIR': str(config), 'NO_PROXY': 'localhost,127.0.0.1'},
+            cwd=tmp_path, capture_output=True, text=True, timeout=120)
+    assert process.returncode == 0, process.stderr[-2000:]
+    (tmp_path / 'forwarded.json').write_text(json.dumps(requests))   # what the model saw (for inspection)
+    events = [json.loads(line) for line in session.read_text().splitlines()]
+    compactions = [e for e in events if e['type'] == 'compaction']
+    assert len(compactions) == 2, [e['type'] for e in events]
+    messages = [e['message'] for e in events if e['type'] == 'message']
+    assert messages[-1]['stopReason'] == 'stop' and CAP_MARK in str(messages[-1]['content'])
+    log = [json.loads(x) for x in (tmp_path / 'compactions.jsonl').read_text().splitlines()]
+    assert [x['window'] for x in log if x['event'] == 'compaction'] == [2, 3]
+    assert any(x['event'] == 'summary_refused' for x in log), 'Pi tried a third compaction in the final window'
+    # each compaction's summary requests (history and/or a split turn's prefix), in windows 1 and 2 only
+    summaries = [x for x in log if x['event'] == 'summary_request']
+    assert sorted({x['window'] for x in summaries}) == [1, 2]
+    assert len(summaries) <= 4
+    assert all(x['max_tokens'] <= 8192 and x['finish_reason'] == 'stop' for x in log if x['event'] == 'summary_request')
+    assert any(x['event'] == 'overflow' for x in log) == trigger.startswith('overflow')
+    if tools:
+        assert any(m['role'] == 'toolResult' for m in messages) and any(m.get('stopReason') == 'toolUse' for m in messages)
+    agent = [r for r in requests if not is_summary_request(r)]
+    by_window = {}
+    for r in agent:
+        found = compaction_summary(r['messages'])
+        by_window.setdefault(None if found is None else found['sha256'], []).append(r)
+    assert len(by_window) == 3 and None in by_window
+    w1 = by_window[None]
+    w3 = [rs for key, rs in by_window.items() if key is not None][-1]
+    final = lambda r: [p for p in r['messages'][1]['content'] if p.get('text') == FINAL_COMPACTION_TEXT]   # noqa: E731
+    assert all(len(final(r)) == 1 for r in w3), 'the final text is on the summary message in every final-window request'
+    assert all(len(final(r)) == 0 for rs in by_window.values() if rs is not w3 for r in rs)
+    notice = lambda r: '[Harness notice]' in json.dumps(r['messages'])   # noqa: E731
+    assert not any(notice(r) for rs in by_window.values() if rs is not w3 for r in rs), 'no notice before the final window'
+    assert any(notice(r) for r in w3)
+    for a, b in zip(w3, w3[1:]):   # append-only within the final window (sticky notices and final text)
+        assert b['messages'][:len(a['messages']) - 1] == a['messages'][:-1]
+    notices = [json.loads(x) for x in (tmp_path / 'finish-notices.jsonl').read_text().splitlines()]
+    assert notices[0]['notice'] == 'final_compaction' and all(x['window'] == 3 for x in notices)
+    assert len(w1) >= 3
+
+
+@pytest.mark.parametrize('policy,expect', [
+    ('compact_capped', {'enabled': True, 'reserveTokens': 12000, 'keepRecentTokens': 9000}),
+    ('submit', {'enabled': False}),
+    (None, {'enabled': False})])
+def test_harbor_adapter_writes_the_policys_compaction(policy, expect, monkeypatch):
+    """settings.json: compaction off for the submit protocol (unchanged), Pi's auto-compaction explicitly on at the
+    frozen reserve and kept tail for the capped one (whatever PI_SETTINGS_JSON says)."""
+    import asyncio
+    from unittest.mock import AsyncMock, patch
+    from harbor.agents.installed.pi import Pi
+    from tb_agents.harness_agents import PiCont16kCached
+    monkeypatch.setenv('PI_SETTINGS_JSON', '{"compaction":{"enabled":false,"reserveTokens":1}}')
+    if policy:
+        monkeypatch.setenv('PI_CONTEXT_POLICY', policy)
+    monkeypatch.setenv('PI_COMPACTION_RESERVE', '12000')
+    monkeypatch.setenv('PI_COMPACTION_KEEP_RECENT', '9000')
+    agent = PiCont16kCached.__new__(PiCont16kCached)
+    agent._upload_config_text = AsyncMock()
+    with patch.object(Pi, '_write_custom_models_json', new_callable=AsyncMock):
+        asyncio.run(agent._write_custom_models_json(None, {}))
+    written = json.loads(agent._upload_config_text.call_args.kwargs['content'])
+    assert written['compaction'] == expect and written['httpIdleTimeoutMs'] == 1800000

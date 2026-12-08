@@ -29,11 +29,11 @@ JOBS = ROOT / 'base_image'
 TOOLS = ['python3', 'python', 'pip3', 'git', 'gcc', 'make', 'cmake', 'tmux', 'sqlite3', 'jq', 'curl', 'time', 'xxd', 'hexdump']
 
 
-def manifest_path():
-    return SHARED / 'bases' / f'{safe_name(REF)}.manifest.json'
+def manifest_path(ref=REF):
+    return SHARED / 'bases' / f'{safe_name(ref)}.manifest.json'
 
 
-def inventory(rootfs):
+def inventory(rootfs, ref=REF, tools=TOOLS):
     """What the image offers, read from its rootfs (no sandbox needed)."""
     rootfs = Path(rootfs)
     pkgs = sorted(p for p in (dpkg_installed(rootfs) or set()) if p)
@@ -43,22 +43,24 @@ def inventory(rootfs):
             m = re.match(r'(.+?)-(\d[^-]*)\.dist-info$', d.name)
             if m:
                 py.append(f'{m.group(1).lower().replace("_", "-")}=={m.group(2)}')
-    tools = {t: any((rootfs / p / t).exists() for p in ('usr/bin', 'bin', 'usr/local/bin')) for t in TOOLS}
+    tools = {t: any((rootfs / p / t).exists() for p in ('usr/bin', 'bin', 'usr/local/bin')) for t in tools}
     pyver = sorted(p.name for p in rootfs.glob('usr/bin/python3.*') if re.fullmatch(r'python3\.\d+', p.name))
-    return {'ref': REF, 'python': pyver, 'pip': sorted(py), 'apt_count': len(pkgs), 'apt': pkgs, 'tools': tools}
+    return {'ref': ref, 'python': pyver, 'pip': sorted(py), 'apt_count': len(pkgs), 'apt': pkgs, 'tools': tools}
 
 
-async def build():
+async def build(here=HERE, ref=REF, tools=TOOLS):
+    """Build `here`/Dockerfile and publish it as the shared base `ref` (other images reuse this with their own
+    directory, ref and tool list, e.g. task_synthesis.deepswe.base_image)."""
     from harbor_ns.cli import default_store
-    sqfs, meta_path = shared_paths(REF)
+    sqfs, meta_path = shared_paths(ref)
     if sqfs.exists() and meta_path.exists():
-        print(f'{REF} already published at {sqfs}; bump VERSION to rebuild')
+        print(f'{ref} already published at {sqfs}; bump VERSION to rebuild')
         return
     store = default_store()
     t0 = time.time()
     # pinned for this job's lifetime: inventoried and squashed after the build (harbor_ns eviction, #451 lesson 7)
-    key, rootfs, meta = await store.build_pinned(HERE, label=f'tasksynth-base-{VERSION}', token=f'base-{os.getpid()}')
-    inv = inventory(rootfs)
+    key, rootfs, meta = await store.build_pinned(here, label=safe_name(ref), token=f'base-{os.getpid()}')
+    inv = inventory(rootfs, ref, tools)
     missing = [t for t, ok in inv['tools'].items() if not ok]
     if missing:
         raise SystemExit(f'base image lacks {missing}; build log: {store.image_dir(key)}/build.log')
@@ -79,32 +81,32 @@ async def build():
     subprocess.run(['dd', f'if={local}', f'of={tmp}', 'bs=64M', 'oflag=direct', 'conv=fsync', 'status=none'],
                    check=True)
     tmp.replace(sqfs)
-    atomic(meta_path, {**meta.to_json(), 'base': REF, 'oci': True})
-    atomic(manifest_path(), {**inv, 'bytes': local.stat().st_size, 'xattrs': xattrs, 'seconds': round(time.time() - t0),
+    atomic(meta_path, {**meta.to_json(), 'base': ref, 'oci': True})
+    atomic(manifest_path(ref), {**inv, 'bytes': local.stat().st_size, 'xattrs': xattrs, 'seconds': round(time.time() - t0),
                              'host': socket.gethostname(), 'time': time.time(),
-                             'dockerfile': (HERE / 'Dockerfile').read_text()})
-    print(json.dumps({'ref': REF, 'sqfs': str(sqfs), 'bytes': local.stat().st_size, 'seconds': round(time.time() - t0)}))
+                             'dockerfile': (here / 'Dockerfile').read_text()})
+    print(json.dumps({'ref': ref, 'sqfs': str(sqfs), 'bytes': local.stat().st_size, 'seconds': round(time.time() - t0)}))
 
 
-def submit(a):
-    JOBS.mkdir(parents=True, exist_ok=True)
+def submit(a, module='task_synthesis.base_image.build_base', name=f'tasksynth-base-v{VERSION}', jobs=JOBS):
+    jobs.mkdir(parents=True, exist_ok=True)
     repo = frozen_checkout()
     env = {'USER': os.environ.get('USER', 'user'), 'HOME': os.environ.get('HOME', '/home/user'),
            'PYTHONNOUSERSITE': '1', 'PATH': '/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin', 'PYTHONPATH': str(repo),
            **PROXY_ENV}
     environment = ' '.join(f"{k}='{v}'" for k, v in env.items())
-    sub = JOBS / f'build-v{VERSION}.sub'
+    sub = jobs / f'build-{name}.sub'
     sub.write_text(f'''universe = vanilla
 executable = /bin/bash
-arguments = "-c 'export HARBOR_NS_LOCAL=$_CONDOR_SCRATCH_DIR/harbor_ns TMPDIR=$_CONDOR_SCRATCH_DIR; exec {PYTHON} -u -m task_synthesis.base_image.build_base run'"
+arguments = "-c 'export HARBOR_NS_LOCAL=$_CONDOR_SCRATCH_DIR/harbor_ns TMPDIR=$_CONDOR_SCRATCH_DIR; exec {PYTHON} -u -m {module} run'"
 initialdir = {repo}
-output = {JOBS}/build-v{VERSION}.$(Cluster).out
-error = {JOBS}/build-v{VERSION}.$(Cluster).err
-log = {JOBS}/build.condor.log
+output = {jobs}/build-{name}.$(Cluster).out
+error = {jobs}/build-{name}.$(Cluster).err
+log = {jobs}/build.condor.log
 request_cpus = 8
 request_memory = 32768
 request_disk = 100G
-+JobBatchName = "tasksynth-base-v{VERSION}"
++JobBatchName = "{name}"
 +MaxRuntime = 14400
 +BypassLXCfs = "true"
 getenv = false

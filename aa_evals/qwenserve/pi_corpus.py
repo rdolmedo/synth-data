@@ -7,9 +7,13 @@ corpus = "<out>/*" with closed_loop = true.
   python pi_corpus.py --runs RUN [RUN ...] --out DIR
 """
 import argparse
-import glob
-import tarfile
+import sys
 from pathlib import Path
+
+_ROOT = str(Path(__file__).resolve().parents[2])
+if _ROOT not in sys.path:
+    sys.path.append(_ROOT)   # the repo root (python pi_corpus.py): runpack reads packed runs' attempts (#706)
+from aa_evals.common import runpack  # noqa: E402
 
 
 def main():
@@ -19,12 +23,12 @@ def main():
     a = ap.parse_args()
     out, n = Path(a.out), 0
     for run in a.runs:
-        for t in sorted(glob.glob(str(Path(run) / 'attempts' / '*' / 'trial.tar.gz'))):
+        for t in sorted(runpack.glob(str(Path(run) / 'attempts' / '*' / 'trial.tar.gz'))):
             key = Path(t).parent.name
             dest = out / f'{Path(run).name}__{key}' / 'raw' / 'harbor' / 'pi-cont16k'
             if (dest / 'wire-requests.jsonl').exists():
                 continue
-            with tarfile.open(t) as tf:
+            with runpack.open_tar(t) as tf:
                 for m in tf.getmembers():
                     if not m.isfile() or '/pi-cont16k/' not in m.name:
                         continue

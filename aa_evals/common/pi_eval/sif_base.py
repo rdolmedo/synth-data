@@ -58,8 +58,13 @@ def sif_env(rootfs: Path) -> dict[str, str]:
     return env
 
 
-def build(sif: Path, ref: str, shared: Path, workdir: str | None, path_prefix: str | None, extra_env: dict) -> dict:
+def build(sif: Path, ref: str, shared: Path, workdir: str | None, path_prefix: str | None, extra_env: dict,
+          replace: bool = False) -> dict:
     from harbor_ns.builder import ImageMeta, _detect_libc, _safe_name
+    existing = shared / 'bases' / f'{_safe_name(ref)}.sqfs'
+    if existing.exists() and not replace:
+        # bases are immutable: task images persisted as deltas on this one (#704) would all go stale and be rebuilt
+        raise SystemExit(f'{existing} exists: publish under a new ref (tag), or pass --replace')
     want = sif.with_suffix('.sha256')
     digest = sha256(sif)
     if want.exists() and want.read_text().split()[0] != digest:
@@ -122,8 +127,11 @@ def main(argv=None):
     ap.add_argument('--workdir', default=None)
     ap.add_argument('--path-prefix', default=None)
     ap.add_argument('--env', action='append', default=[], metavar='K=V')
+    ap.add_argument('--replace', action='store_true',
+                    help='overwrite an existing base (every image persisted as a delta on it is rebuilt, #704)')
     a = ap.parse_args(argv)
-    build(Path(a.sif), a.ref, Path(a.shared), a.workdir, a.path_prefix, dict(x.split('=', 1) for x in a.env))
+    build(Path(a.sif), a.ref, Path(a.shared), a.workdir, a.path_prefix, dict(x.split('=', 1) for x in a.env),
+          a.replace)
 
 
 if __name__ == '__main__':

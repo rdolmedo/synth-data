@@ -218,6 +218,46 @@ def release(name: str, reason: str, root=None, runner=None, user=None) -> dict:
     return out
 
 
+def release_together(names, reason: str, root=None, runner=None, user=None) -> list:
+    """release() for several servers in ONE condor_rm (co-located servers: removed one by one, another user's job can
+    take the GPUs the first one frees before the second goes, m5ds 11-22 on cpu402). Each job.json job is checked as in
+    release() (queued and ours); the others are skipped with their reason. One record per server in released.jsonl."""
+    runner = runner or subprocess.run
+    me = user or os.environ.get('USER') or getpass.getuser()
+    recs, ids = [], []
+    for name in names:
+        jid = (_read(registry_root(root) / name / 'job.json') or {}).get('job_id')
+        rec = {'time': time.time(), 'name': name, 'job_id': jid, 'reason': reason}
+        if not jid:
+            rec.update(action='none', why='no job.json')
+        else:
+            status, owner = _queue(jid, runner)
+            if status == '?':
+                rec.update(action='none', why='condor_q failed')
+            elif status is None:
+                rec.update(action='none', why='not in the queue')
+            elif owner != me:
+                rec.update(action='none', why=f'owner {owner} is not {me}')
+            else:
+                ids.append(str(jid))
+        recs.append(rec)
+    ok = False
+    if ids:
+        try:
+            ok = runner(['condor_rm'] + ids, capture_output=True, text=True, timeout=60).returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            ok = False
+    for rec in recs:
+        if 'action' not in rec:
+            rec.update(action='removed' if ok else 'none', why='' if ok else 'condor_rm failed')
+        try:
+            with open(registry_root(root) / rec['name'] / 'released.jsonl', 'a') as f:
+                f.write(json.dumps(rec) + '\n')
+        except OSError:
+            pass
+    return recs
+
+
 if __name__ == '__main__':   # for shell submitters (aa_evals/omniscience/submit.sh)
     import sys
     if sys.argv[1:] != ['condor-env']:

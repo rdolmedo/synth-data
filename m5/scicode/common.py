@@ -9,7 +9,8 @@ import time
 from pathlib import Path
 
 DATA = Path(os.environ.get('M5_SCICODE_DATA', '/data/aai/m5/scicode'))
-ALLOC = Path('/opt/aai/m5-coord/alloc.json')
+# M5_ALLOC: a later campaign's own alloc.json (same schema), e.g. sft-synth (2026-11-25); default the M5 coordinator's
+ALLOC = Path(os.environ.get('M5_ALLOC', '/opt/aai/m5-coord/alloc.json'))
 SERVING = Path('/data/aai/tbench/tasksynth/serving')
 VENV_PY = os.environ.get('M5_SCICODE_PY', '/data/aai/venvs/m5-scicode/bin/python')
 REPO = Path(__file__).resolve().parents[2]

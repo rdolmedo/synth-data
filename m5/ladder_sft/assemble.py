@@ -42,7 +42,7 @@ sys.path.insert(0, str(S))
 import render as RD   # noqa: E402
 from data import write_dataset   # noqa: E402
 
-FIRST = {'automationbench': V / 'W-3b', 'gdpval': V / 'W-3b', 'gdppdf': V / 'W-3b', 'omniscience': V / 'W-3b',
+FIRST = {'gdpval': V / 'W-3b', 'gdppdf': V / 'W-3b', 'omniscience': V / 'W-3b',
          'critpt': V / 'S-3b', 'hle': V / 'S-3b', 'scicode': V / 'S-3b', 'tbsci_lite': V / 'S-3b', 'tb': IB}
 E, PACK_LEN = 2, 131072
 
@@ -96,7 +96,7 @@ def plan(budget, seed, require_complete, exclude=None, keep_m1=False):
             train[r['group']].append(i)
             tok[r['group']] += pool[repl[r['id']]]['n_tokens'] if r['id'] in repl else int(r['n_tokens'])
         dup_t2 = 0
-        if suite in ('automationbench', 'gdpval', 'critpt', 'tbsci_lite'):   # Pi: one second trace per task
+        if suite in ('gdpval', 'critpt', 'tbsci_lite'):   # Pi: one second trace per task
             for g, ks in t2.items():   # a split run's overshoot (t2/fence.py): keep the lowest id (run A's)
                 if len(ks) > 1:
                     dup_t2 += len(ks) - 1

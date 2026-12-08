@@ -9,6 +9,10 @@
 
 RUN = $AA_RUNS_ROOT/<bench>/<run_id>/ (default /data/aai/aa_evals/runs_fallback; never /home, which is not
 for runs, logs or data: see aa_evals/README.md "Cost and storage rules") in eval_q35's run layout (config.json, queue/, attempts/<key>/trial.tar.gz + outcome.json, serve/) plus items.jsonl and summary.json (aa_evals contract; written by the last worker, or --score).
+Packed runs (#706, tbshared/runpack.py): the last worker of a finished run submits a job that packs it (Level 2:
+attempts/, queue/ ... into RUN/_packed.zip; config/summary/items stay loose); --no-auto-pack (or RUNPACK_AUTO=0 at
+launch) records "runpack": {"auto": false}. --score / --stop / --resubmit / a relaunch on a packed run refuse with the
+unpack command; --unpack restores the loose tree first.
 No serving job of our own: the workers (worker.py) keep serve/endpoint.url and queue/admission.json from the registry.
 
 Protocol (eval_q35 common.PROTOCOL_PI180, unchanged): Pi 1.2.0 pi-cont16k with the bash180 bundle, 132,000-token
@@ -35,6 +39,7 @@ from pathlib import Path
 from aa_evals.common import aai_open
 from aa_evals.common import condor_cost
 from aa_evals.common import diskcap
+from aa_evals.common import runpack
 from aa_evals.common import serving
 from aa_evals.common.harbor_mswea import endpoint
 from aa_evals.common.harbor_mswea.queue import atomic, now, read
@@ -235,6 +240,12 @@ def bench_shape(bench: str) -> dict | None:
     return shapes[key] if key else None
 
 
+def detect_dp_size(ep: dict) -> int:
+    """vLLM DP ranks behind the run's registry (dp.detect): task-synthesis launches only; 1 otherwise."""
+    from aa_evals.common.pi_eval import dp
+    return dp.detect(ep)
+
+
 def shape_check(bench: str, slots: int, cpus: int | None, mem_gb: int | None) -> dict:
     """Explicit CPUs / RAM against the measured shape at the same slots: {'shape_key', 'measured', 'warnings'}."""
     from tbshared import pipeline_config
@@ -349,6 +360,10 @@ def _record_jobs(run: Path, recs: list[dict]) -> None:
 
 
 def status(run: Path) -> dict:
+    if runpack.is_packed(run):   # finished and packed (#706): the loose summary, not an empty queue
+        man = runpack.RunTree(run).manifest or {}
+        return {'run': str(run), 'packed': True, 'packed_at': man.get('packed_at'),
+                'unpack': runpack.unpack_command(run), 'summary': read(run / 'summary.json')}
     q = run / 'queue'
     names = lambda d, suf='': {p.name.removesuffix(suf) for p in (q / d).glob('*')} if (q / d).exists() else set()
     done, claims = names('done', '.json'), names('claims')
@@ -361,6 +376,16 @@ def status(run: Path) -> dict:
     if (run / 'summary.json').exists():
         s['summary'] = read(run / 'summary.json')
     return s
+
+
+def check_dp_rank_choice(choice, dp_size) -> None:
+    """--dp-rank-choice least_loaded: a warning when the run pins no DP rank at all. (pi_eval's turn gate is one
+    gate per URL, TurnGateHost ranks=1, so it does not depend on the rank choice.)"""
+    if choice != 'least_loaded':
+        return
+    if (dp_size or 1) <= 1:
+        print('WARNING: --dp-rank-choice least_loaded has no effect without --data-parallel-size > 1 (this run does '
+              'not pin DP ranks)', file=sys.stderr)
 
 
 def build_parser(d: dict | None = None) -> argparse.ArgumentParser:
@@ -463,6 +488,11 @@ def build_parser(d: dict | None = None) -> argparse.ArgumentParser:
     ap.add_argument('--score', action='store_true')
     ap.add_argument('--resubmit', type=int, default=0, help='submit N more workers to an existing run')
     ap.add_argument('--stop', action='store_true', help='workers stop claiming (RUN/STOP_WORKERS); running attempts finish')
+    ap.add_argument('--unpack', action='store_true',
+                    help='a packed run (#706): restore its loose tree first, then --score / resume / --resubmit')
+    ap.add_argument('--no-auto-pack', action='store_true',
+                    help='new run: never pack it automatically when it finishes (config "runpack": {"auto": false}); '
+                         'RUNPACK_AUTO=0 at launch does the same')
     ap.add_argument('--runtime-cache-manifest', default=d.get('runtime_cache_manifest', runtime_cache.DEFAULT_MANIFEST),
                     help='pinned public runtime package cache manifest (evaluator staging; agents install offline)')
     ap.add_argument('--runtime-cache-manifest-sha256', default=d.get('runtime_cache_manifest_sha256', runtime_cache.DEFAULT_MANIFEST_SHA256))
@@ -470,6 +500,22 @@ def build_parser(d: dict | None = None) -> argparse.ArgumentParser:
                     help='Pi input metadata: resolve actual serving launch by default; explicit declarations '
                          'support unknown URL endpoints but cannot contradict known launch capability')
     ap.add_argument('--no-submit', action='store_true')
+    ap.add_argument('--data-parallel-size', type=int, default=None,
+                    help='vLLM data-parallel ranks behind each registry URL: > 1 pins every attempt to one rank '
+                         '(eval_q35 worker PI_DP_RANK -> the Pi proxy --dp-rank -> X-data-parallel-rank), so its turns '
+                         'reuse that rank\'s prefix cache. Default: detected for task-synthesis registries (and '
+                         'aggregates over them) from launch.json --data-parallel-size; 1 otherwise (aa-serving evals '
+                         'unchanged). m5ds #578: unpinned per-session prefix hit 0.58-0.80')
+    ap.add_argument('--replica-choice', choices=('hash', 'least_loaded'), default=None,
+                    help="which registry URL a new attempt is pinned to for its whole life: 'hash' (default: of its "
+                         "task and attempt) or 'least_loaded' (the less loaded of two random URLs by the registry's "
+                         "'load' map, e.g. an aggregate registry over several servers, m5/ds/aggregate.py; the worker "
+                         "then claims while any listed URL is live and trusts the registry's list)")
+    ap.add_argument('--dp-rank-choice', choices=('hash', 'least_loaded'), default=None,
+                    help="with --data-parallel-size > 1: which DP rank behind its URL a new attempt is pinned to for its "
+                         "whole life (one prefix cache): 'hash' (default: sha256 of the attempt key, as before) or "
+                         "'least_loaded' (at its claim, the rank with the fewest live attempts of this run on that URL, "
+                         "recorded in the claim dir; mochi_serve/README.md has the Mochi measurement)")
     ap.add_argument('--pack-claims', action=argparse.BooleanOptionalAction, default=True,
                     help='#531: when the claimable work fits in the free slots of fuller live workers, a worker '
                          'leaves it to them, so emptied workers exit (claim_pack.py). Recorded in config.json; runs '
@@ -485,8 +531,9 @@ def build_parser(d: dict | None = None) -> argparse.ArgumentParser:
                          "completing a turn) since the oldest unanswered request for this long. Default: "
                          "request_gaps.json stall_sec (3660 s, two of Pi's 1800 s timeouts); 0 = stall rule off")
     ap.add_argument('--lazy-workers', action=argparse.BooleanOptionalAction, default=None,
-                    help='#378: submit no worker at creation; the dispatcher submits the first --workers (default '
-                         'launch-small) when it first grants this run credit. Default: on under a dispatcher whose '
+                    help='#378: submit no worker at creation; the dispatcher submits the first workers when it first '
+                         'grants this run credit: --workers (default launch-small), or with pi_autoscale only what '
+                         'that first grant needs (#578). Default: on under a dispatcher whose '
                          'dispatch.json records lazy_workers (new dirs), off without --dispatch or under older dirs')
     return ap
 
@@ -518,6 +565,12 @@ def main(argv=None, defaults: dict | None = None) -> None:
     if a.status:
         print(json.dumps(status(run), indent=1, default=str))
         return
+    if runpack.is_packed(run):   # never resume / score / stop a packed run from its empty loose tree (#706)
+        if not a.unpack:
+            raise SystemExit(str(runpack.PackedRunError(run, '--score / --stop / --resubmit / a relaunch')) +
+                             ' (or pass --unpack)')
+        print(f'{run}: unpacking (#706) ...', flush=True)
+        print(json.dumps(runpack.unpack(run)), flush=True)
     if a.score:
         print(json.dumps(score.finalize(run), indent=1))
         return
@@ -546,6 +599,15 @@ def main(argv=None, defaults: dict | None = None) -> None:
             raise SystemExit('runtime package cache policy differs from this stored run; use a new run ID')
         if finish_notice_conflict(cfg, a):
             raise SystemExit('finish notice policy differs from this stored run; use a new run ID')
+        if a.data_parallel_size is not None and a.data_parallel_size != cfg.get('data_parallel_size', 1):
+            print(f"WARNING: --data-parallel-size {a.data_parallel_size} ignored: this run keeps its stored "
+                  f"{cfg.get('data_parallel_size', 1)}", file=sys.stderr)
+        if a.replica_choice and a.replica_choice != cfg.get('replica_choice', 'hash'):
+            print(f"WARNING: --replica-choice {a.replica_choice} ignored: this run keeps its stored "
+                  f"{cfg.get('replica_choice', 'hash')!r}", file=sys.stderr)
+        if a.dp_rank_choice and a.dp_rank_choice != cfg.get('dp_rank_choice', 'hash'):
+            print(f"WARNING: --dp-rank-choice {a.dp_rank_choice} ignored: this run keeps its stored "
+                  f"{cfg.get('dp_rank_choice', 'hash')!r}", file=sys.stderr)
         if a.verifier_toolchain_bundle and a.verifier_toolchain_bundle != cfg.get('verifier_toolchain_bundle'):
             print(f"WARNING: --verifier-toolchain-bundle {a.verifier_toolchain_bundle} ignored: this run keeps its "
                   f"stored {cfg.get('verifier_toolchain_bundle')!r} (#531 B5)", file=sys.stderr)
@@ -574,6 +636,16 @@ def main(argv=None, defaults: dict | None = None) -> None:
         if not ok and not a.no_submit:
             raise SystemExit(f'model {a.model} not usable now: {why} (the workers wait for it; --no-submit to prepare)')
         ep = ep or endpoint.resolve(a.model)
+        if a.data_parallel_size is None:
+            a.data_parallel_size, a.dp_source = detect_dp_size(ep), 'launch.json'
+        else:
+            a.dp_source = 'flag'
+            if detect_dp_size(ep) not in (1, a.data_parallel_size):
+                print(f'WARNING: --data-parallel-size {a.data_parallel_size} differs from the registry launch '
+                      f'({detect_dp_size(ep)}): ranks >= the server size are rejected', file=sys.stderr)
+        if ep.get('aggregate') and a.replica_choice != 'least_loaded':
+            raise SystemExit(f'{a.model} is an aggregate registry over several servers (m5/ds/aggregate.py): use '
+                             f'--replica-choice least_loaded (hash mode would probe every server and ignore load)')
         served = ep['served']
         inputs = model_input.resolve(ep, a.model_images)
         request = resolve_request(ep, a.request_preset, a.request_overrides, a.reasoning_effort)
@@ -658,6 +730,7 @@ def main(argv=None, defaults: dict | None = None) -> None:
     ctx_gate = bool(req.get('ctx_gate')) if a.ctx_gate is None else a.ctx_gate
     if a.agent != 'pi':
         ctx_gate = False
+    check_dp_rank_choice(a.dp_rank_choice, a.data_parallel_size)
     n_items = len(names) * a.attempts
     # --no-submit: no worker at all, not even at the first grant (prepared while the model is down, or by hand)
     a.lazy_workers = lazy_workers(a.lazy_workers, a.dispatch) and not a.no_submit
@@ -705,6 +778,8 @@ def main(argv=None, defaults: dict | None = None) -> None:
                                     for t in names},
         'categories': d.get('categories_fn', lambda b: {})(bpath),
         'registry_request': ep.get('request') if a.agent == 'pi' else None,
+        # #706: packed (Level 2) by a job its last worker submits once the run is finished, unless opted out
+        'runpack': {'auto': not (a.no_auto_pack or runpack.env_opt_out())},
         'registry_dir': str(Path(ep['registry']).parent) if a.agent == 'pi' and ep.get('registry') else None,
         # the registry root this run reads ({} = production): forwarded into every worker job, also the ones the
         # dispatcher submits later from another process
@@ -714,6 +789,10 @@ def main(argv=None, defaults: dict | None = None) -> None:
         'lazy_workers': bool(a.lazy_workers),   # the dispatcher submits the first workers at the first grant
         # #531: scarce work to the fullest workers (claim_pack.py); never with tbsched (its lifecycle decides)
         'pack_claims': bool(a.pack_claims) and not a.sched_state,
+        'replica_choice': a.replica_choice or 'hash',
+        'dp_rank_choice': a.dp_rank_choice or 'hash',
+        **({'data_parallel_size': a.data_parallel_size, 'data_parallel_size_source': getattr(a, 'dp_source', 'flag')}
+           if (a.data_parallel_size or 1) > 1 else {}),   # non-Pi runs (oracle) never detect: None
         # #531 A5: hung-session watchdog ({'idle_sec', 'p99_gap_sec', 'source'}; None = off, and for the oracle)
         'hung_watchdog': hung.resolve(a.bench, a.hung_watchdog_sec, stall_override_sec=a.hung_stall_sec)
         if a.agent == 'pi' else None,
@@ -766,7 +845,7 @@ def main(argv=None, defaults: dict | None = None) -> None:
     print(f'{run}: {len(names)} tasks x {a.attempts} attempts, {n_workers} worker(s) x {a.slots} slots, '
           f'max {a.max_in_flight} in flight, code {code}')
     if a.lazy_workers:
-        print(f'{run}: lazy workers: the dispatcher submits the first {n_workers} at its first grant')
+        print(f'{run}: lazy workers: the dispatcher submits up to {n_workers} at its first grant (what that grant needs)')
     elif not a.no_submit:
         submit_workers(run, cfg, n_workers)
 

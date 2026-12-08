@@ -320,6 +320,18 @@ class Lane:
         self.flush()
 
 
+def budget_ceiling(cfg: dict) -> int | None:
+    """The most the dispatcher's budget can reach from its dispatch.json: budget_max, else 2x budget under the auto
+    budget (the dispatcher's own default ceiling), else the fixed budget. A manual `dispatcher budget DIR N` can still
+    go higher."""
+    b0 = cfg.get('budget')
+    if b0 is None:
+        return None
+    if cfg.get('auto_budget'):
+        return int(cfg.get('budget_max') or 2 * int(b0))
+    return int(b0)
+
+
 def open_dispatch(dispatch_dir: str | Path, suite: str, run: str | Path, name: str | None = None, **kw):
     """A client's lane under a dispatcher DIR: (lane, predict(item) -> seconds, record for the client's config)."""
     from .durations import Durations
@@ -330,5 +342,5 @@ def open_dispatch(dispatch_dir: str | Path, suite: str, run: str | Path, name: s
     dur = Durations(cfg.get('durations'), cfg.get('model'))
     lane = Lane.open(d, suite, run, name=name, **kw)
     rec = {'dir': str(d), 'lane': lane.name, 'suite': suite, 'claim_order': 'longest_predicted_first',
-           'durations': dur.describe()}
+           'durations': dur.describe(), 'budget': cfg.get('budget'), 'budget_ceiling': budget_ceiling(cfg)}
     return lane, (lambda item: dur.predict(suite, str(item))), rec

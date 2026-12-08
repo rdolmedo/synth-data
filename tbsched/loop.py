@@ -157,7 +157,7 @@ class Scheduler:
             # a run whose worker clusters we cannot see (none recorded, condor down) has unknown liveness: heartbeats only
             run_known = known and bool(clusters[name])
             alive = (lambda w: (str(w).split('-')[0] in self.jobs) if w else None) if run_known else None
-            pend = work.pending(d, worker_alive=alive, now=now)
+            pend = work.pending(d, worker_alive=alive, now=now)   # a packed run (finished, #706): drained, no claims
             claims = d / 'queue' / 'claims'
             cache = self.pin_cache.setdefault(name, {})
             keys = work._names(claims)

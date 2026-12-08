@@ -126,7 +126,7 @@ cpus_per_gpu = 10
 memory_gib = 640
 disk_gib = 1200
 bid_per_job = { 4 = 63 }
-exclude_nodes = ["cpu207", "cpu307", "cpu403", "cpu405", "gpu132"]   # cpu404 served …-calibforge-slots48 at full throughput (10-25); cpu403: cuInit fails (GPU preflight); cpu405: a stuck foreign process holds 43 GB of GPU 4 (2026-10-24), vLLM 0.97 fails there
+exclude_nodes = ["cpu207", "cpu403", "cpu405", "gpu132"]   # cpu307 dropped 2026-11-21: healthy at the 11-15 re-check, served m5-ds (11-17) and m5ds-pilot (11-21, 20:50 onwards) without faults, not on the live bad-node list; cpu404 served …-calibforge-slots48 at full throughput (10-25); cpu403: cuInit fails (GPU preflight); cpu405: a stuck foreign process holds 43 GB of GPU 4 (2026-10-24), vLLM 0.97 fails there
 
 [worker_resources]
 # 2026-10-24 (issue #7): 32 agent slots per 16-CPU job (was 8). Post-fix workers used 0.23-0.40 cores and ~0.25 GiB

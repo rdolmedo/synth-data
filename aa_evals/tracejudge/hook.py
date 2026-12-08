@@ -100,18 +100,19 @@ def _native_proxy_reviews(run_dir, trace_rows):
     from aa_evals.tracejudge.layouts import _offline_proxy_review
     run_dir = Path(run_dir)
     pattern = re.compile(r'(.+__a(?:0|[1-9]\d*))__r(0|[1-9]\d*)')
+    from aa_evals.common import runpack   # a packed run (#706): its attempts from the zip
     try:
         config = json.loads((run_dir / 'config.json').read_text())
     except (OSError, ValueError):
         config = {}
     groups, outcomes, unreadable = {}, {}, set()
-    for path in (run_dir / 'attempts').glob('*/outcome.json'):
+    for path in map(Path, runpack.glob(str(run_dir / 'attempts' / '*' / 'outcome.json'))):
         key = path.parent.name
         match = pattern.fullmatch(key)
         if not match:
             continue
         try:
-            outcome = json.loads(path.read_text())
+            outcome = json.loads(runpack.read_text(path))
             if not isinstance(outcome, dict):
                 raise ValueError('native outcome is not an object')
         except (OSError, ValueError):
@@ -126,7 +127,7 @@ def _native_proxy_reviews(run_dir, trace_rows):
     # These are integrity anchors only; flags never override native retry selection.
     known = {key for key, row in trace_rows.items() if isinstance(row.get('recorded'), dict)
              and row['recorded'].get('offline_proxy_review_required') is True}
-    known.update(path.parent.name for path in (run_dir / 'attempts').glob('*/offline-proxy-review.json'))
+    known.update(Path(path).parent.name for path in runpack.glob(str(run_dir / 'attempts' / '*' / 'offline-proxy-review.json')))
     required, pending, physical_required, physical_pending, reviewed = set(), set(), set(), set(), {}
     for key in set(outcomes) | known:
         match = pattern.fullmatch(key)

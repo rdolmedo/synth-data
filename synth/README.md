@@ -64,8 +64,30 @@ Stages:
   The controller then cuts the live attempts (kept as truncated data, `TailCut`), finalizes and releases
   serving. Override the defaults in `[tail]`, or live in `ops/tail-policy.json`. Evaluation reports pass@1
   both with unresolved attempts as failures and over resolved attempts only, with the unresolved reasons.
+
+  A second rule applies under `budget_stop = "saved"`: a budget the task list cannot reach. It fires when the list
+  is resolved (`starved_list_fraction`, 99% of tasks opened or invalid) and nothing has been dispatched for
+  `starved_minutes` (5). It also requires at most `starved_fraction` (50%) of capacity in flight and no open stream.
+  It then cuts every live attempt, however young. swebenchpro prod-s1 (2026-12-04) closed its stream (END_AFTER)
+  with ~10% more tasks than its budget needed. The rule cut 733 attempts (18% of the tasks, median 74k tokens and
+  20 min in), which then had to be re-run as a second campaign. Keep at least 25% task surplus before ending a
+  stream, or leave it open until the budget is near. For a frozen re-run list, set `[tail] starved_minutes` very
+  large.
+  Under `budget_stop = "projected"`, only the hold rule applies. On `[serving] external` a tail holds no GPU of the
+  campaign's own, so a small `idle_fraction` and a long `hold_minutes` (e.g. 0.02 / 60) let the last traces finish.
 * **`ops/CLOSE_TRAIN.json`** (`{"reason": ...}`) ends training now with what it has; live attempts are kept
   as truncated data. `completion.json` records the close and lists the tasks below target.
+* **`[serving] external`** runs the campaign on shared model servers of the task-synthesis registry
+  (`tbshared.serving`, serve_teacher's `<root>/<name>/endpoints.json`) instead of its own serving jobs
+  (synth/external.py): a list of registry names, or the path of a pool file `{"names": [...]}` whose members rotate
+  (a replacement server gets a new name), re-read every tick. The controller then never submits, scales, drains or
+  releases serving. A server is used only when its served name, weights revision, request block and
+  `--max-model-len` match the campaign's teacher and protocol. New attempts go to listed, fresh members only; attempts
+  on a member that went stale or left the list continue while it publishes, and are interrupted and retried elsewhere
+  once its endpoints.json is gone for 90 s. A dp_internal server (one URL, `--data-parallel-size N`) is one backend
+  with N ranks: every attempt is pinned to its least-loaded rank (`X-data-parallel-rank`), so its prefix cache stays
+  on one rank. Admission: `external_max_agents` (125) attempts per server (live: `max_agents_per_backend`), none new
+  while the server's queue has been non-empty for `external_wait_hold_sec` (60) or its `/metrics` cannot be read.
 * **`ops/serving/RETAIN.json`** keeps a campaign's serving jobs up past its completion. A successor with
   `[serving] adopt_ops = "<that campaign>/ops"` runs on them, provided the engine command, context and output
   limits are identical. Adoption is recorded in the source's `ops/serving/adopters/`, and RETAIN.json holds the
@@ -76,6 +98,114 @@ Stages:
   (`"7"`) or an inclusive range (`"0-39"`); values may set `slots`, `cpus`, `memory_gib` and `disk_gib`, and an
   exact index wins over a range. Running workers keep their shape. Dispatch fills workers by the fraction of their
   own slots in use, so a mixed fleet carries load in proportion to slots (worker-shape A/Bs within one campaign).
+
+## Two-arm evals with a shared prefix (`[branch]`, `synth/branch.py`, ev2)
+
+Arm F (the v4 finish notice) and arm C (capped compaction, #708) are evaluated on ONE trajectory up to arm F's first
+notice (context >= window - 40,000), then branch. Two eval campaigns per model, run at the same time:
+
+```toml
+# arm F = an s1-style eval campaign (v4 notice: the default protocol) plus
+[branch]
+record = true
+# arm C = the same campaign with [protocol.compaction] (s2-style) plus
+[branch]
+replay_from = "/data/.../<arm F campaign root>"   # absolute; prepare arm F first
+pace = 1.0                                         # optional: replay waits recorded model time x pace
+pace_cap = 600                                     # optional: at most this many s per replayed response
+exact = true                                       # default: exact-context replay (false: cosmetic matching only)
+```
+
+* **Record** (arm F, `tb_agents/pi_branch.py` in the context guard): every forwarded exchange, request and response
+  bytes, in `<arm F>/eval/branch/<task>__a<k>/`. `branch.json` marks the first request the guard acts on: the
+  notice, or the window end for an attempt that skips the notice. The controller writes `outcome.json` there when the
+  attempt is final (not on an infrastructure failure: its retry records again).
+* **Replay** (arm C): a fresh sandbox of the same task. While arm C's requests equal arm F's recorded ones (`seed`
+  aside), the guard serves the recorded responses, so no inference runs, and Pi re-executes every tool call, which
+  rebuilds the sandbox state.
+  - Tool output that differs only in volatile spans is replaced by arm F's text, in that request, in every later
+    one, and in Pi's compaction summaries. Volatile spans: durations, times, sizes, pids, ids, host noise, run names,
+    reordered listings (`tb_agents/pi_branch.cosmetic`).
+  - **Exact context** (`exact = true`, the default; ev2 ruling 12-04). A diverged-then-live slot samples E_s2[o],
+    not E_s2[o | branch], which biases arm C toward the no-branch outcome. So a tool result that differs materially
+    is replaced by arm F's too (a forced substitution): arm C's context up to the branch is always arm F's
+    transcript, and the sandbox re-executes arm F's actions.
+    - Each forced substitution is classified from its tool call (`pi_branch.action_class`, a quote-, heredoc- and
+      substitution-aware shell parse; a command's class is its most severe part, `find -exec`, `xargs`, `sh -c`,
+      `$(...)` included):
+      - read: inspection (find/ls/cat/grep, read-only git, package listings, `go env`, version probes);
+      - write: changes only scratch files (/tmp, /var/tmp, /dev/shm), or writes text fixed by the command (echo/printf
+        of unexpanded words, cat/tee of a literal heredoc) and may remove it again;
+      - test: a test run (pytest, jest, `go test`, `yarn jest`, ...);
+      - other: anything that may change the sandbox (builds, installs, scripts, edits, `sed -i`).
+    - An `other` one marks the slot `state_risk`: its sandbox may not match its transcript.
+  - Only a structural mismatch (a message missing, extra, or of another role or shape) still ends the replay. Arm C
+    then runs live, and the slot is invalid: flagged and kept out of headlines.
+  - The branch request goes to the model live without the notice; arm C then compacts.
+  - Per attempt, `<trial>/pi-cont16k/branch-replay.json` holds:
+    - served/live counts and tokens;
+    - the substitutions, and the forced ones by class, with their calls and snippets;
+    - any divergence's index, reason and snippets.
+* **Scheduling.**
+  - Arm C starts (task, k) only once arm F's attempt has branched.
+  - An attempt that ended before the branch point is graded once: arm C takes arm F's outcome (`shared_from` in
+    arm C's manifest) and never re-runs it.
+  - Arm C's tail rule waits while arm F still runs.
+  - Replaying attempts hold an admission slot but send no inference, so raise `max_agents_per_backend` for arm C if
+    it starves.
+* **Checks.** prepare refuses arm C when arm F did not record, or ran another model/revision or request block. It also
+  refuses a protocol that differs in `synth.branch.SHARED_PROTOCOL` (context, output, timeout, Pi version, bundle,
+  resamples, glibc-compat), another `[harbor]` sandbox (memory, disk, resource guard, watchdog, proxy policy), tasks
+  arm F lacks, or more attempts per task than arm F. A `[harbor]` key that differs in configuration but not in the sandbox it produces can be listed in
+  `[branch] harbor_equivalent = {<key> = "<why it is the same sandbox>"}`: a reason per key, arm C only, and only for
+  keys that actually differ. The table is frozen into the campaign and echoed by `synth.branch report`. Example: arm F
+  prepared before #730 vs arm C with `offline_bypass = false`, whose agent env, /etc/environment and verifier env a
+  probe showed identical (ev2-deepswe). After building arm C's eval
+  bundle it checks that every task is byte-identical to arm F's prepared `ops/eval_tasks.tar`: a source bundle
+  rebuilt between the arms would change the sandbox or the verifier.
+* **Wall clock.** An arm-C attempt is one attempt from its own start: replayed model time and re-executed tools put it
+  at the branch at about arm F's elapsed time. The timestamps are `record.json` "created" / `branch.json` "time" (arm
+  F) and `branch-replay.json` "started" / "branched.time" (arm C).
+* **Serving.** Pool rotation is unaffected: the guard reads `raw/<uid>/endpoint.txt` before every live request, and
+  replayed requests reach no server.
+* **Report.** `python -m synth.branch report <arm F root> <arm C root> [--out f.json]` gives per-arm score
+  (task bootstrap), resolved-only, and tokens per arm. Arm C's tokens are split three ways:
+  - reused: arm F's prefix, all of it when the replay reached the branch, only the served exchanges when it diverged;
+  - live: its own requests;
+  - shared: arm F's whole attempt, for attempts that ended before the notice.
+  The replay itself uses no GPU, so GPU time on a shared server splits by live tokens.
+  - Paired rows, both arms on the same slots:
+    - `headline`: valid slots without state risk. A valid slot is shared, or a replay that reached the branch with
+      arm F's branch request: equal, cosmetically different, or `compacted`. Compacted means Pi compacted at the
+      branch because arm F's branch context already exceeded arm C's reserve (a final or pi_output_budget branch
+      after a large step). The request is then arm F's system message, Pi's summary and a verbatim tail of arm F's
+      messages, and that compaction is the treatment. Any other structural difference there diverges
+      (`branch_request`). Replays that older guards marked branched with match `mismatch` are reported by the same
+      rule from their log: `branch_compacted` if Pi compacted at the branch, else `branch_request_mismatch_at_replay`.
+      12-05: 4 live replays; the 2 LAB prod ones compacted and the other 2 diverged.
+    - `sensitivity`: all valid slots.
+    - `all`: the diagnostic comparison that includes divergent replays.
+    - Invalid arm-F records and outcomes count as coverage gaps across every paired row.
+  - It also gives:
+    - the share branched;
+    - `invalid_upstream`: slots with an invalid arm-F record or with a missing, malformed, or unreadable outcome
+      once arm F finishes. These slots stay visible in the manifest and count as settled for arm C's controller.
+      A finished replay that did not reach the branch on a record it cannot replay is one too, whatever ended it:
+      `upstream_record_corrupt_at_replay` (the guard read a damaged response) and `upstream_record_unreplayable` (the
+      record it replayed, a repaired copy if `branch-replay.json` names one, fails `record_status`). A replay that
+      diverged for a model-side reason at request j on a record damaged at a later exchange therefore leaves the
+      divergence counts: that slot could never be a valid sample, so model divergences are slightly undercounted.
+      `unresolved_replays` counts finished attempts whose replay never resolved on a sound record.
+    - the divergence rate (invalid slots) with causes: reason:role, and every divergence with its request and snippets;
+    - forced substitutions by class and state-risk slots;
+    - the served share of the prefix.
+  - Forced substitutions are classified again under the current rules (`pi_branch.reclassify`: the live text from
+    the attempt's `wire.jsonl`, the call and recorded text from arm F's record), so replays that ran on an older
+    classifier are reported like new ones. The replay-time values stay in each slot (`state_risk_at_replay`,
+    `forced_by_class_at_replay`) and in `state_risk_slots_at_replay`; `--as-replayed` reports those instead.
+  `python -m synth.branch status <record dir>` summarizes one recorded attempt. `python -m synth.branch audit
+  <arm F>` lists the records arm C cannot replay among those whose outcome says branched and valid (arm F on code
+  before `record_status` verified served responses, 12-05: 47 of 2,651 in the live campaigns); exit 1 if any.
 
 ## Task streams (`synth/stream.py`)
 
@@ -341,12 +471,43 @@ the old limits. Re-preparing such a campaign with this checkout is refused (`fre
   The agent's end (Harbor's `trajectory.json`) disarms it, so the verifier is never cut. The stall rule needs the eval
   profile's `wire-responses/` and the accounting rule a response-budget guard; synthesis runs neither by default.
   Frozen campaigns without the key run without it.
+* **Capped compaction (#708, DeepSWE-style synthesis; off by default).** `[protocol] compaction = false` (the
+  default: the attempt ends at the window, as above) or a table: Pi auto-compacts at most `max` times. Windows before
+  the last compaction carry no finish notice; when the exact context leaves less than `reserve_tokens`, Pi compacts
+  (its own threshold, or the guard's overflow answer, which Pi's overflow recovery treats as compact-and-retry) and
+  continues. The last compaction's continuation gets `final_notice` joined to Pi's summary message in every request
+  of the final window; the finish notice (v4, unchanged) applies there, the window ends the attempt, and the guard
+  refuses Pi's summary requests, so no compaction past `max` happens. Table (defaults): `max = 2`,
+  `final_notice = "This is your final compaction, please finish now"`, `reserve_tokens = 16384` and
+  `keep_recent_tokens = 20000` (Pi 1.2.0's settings), `summary_max_tokens = 16384` (the guard raises a summary
+  request's output budget from Pi's 0.8 x reserve = 13,107 to min(this, window - prompt); at most
+  `max_output_tokens`, the engines' per-request cap; 0 leaves it). Also per task source (`[[protocol.overrides]]`
+  `compaction = ...`). Frozen as a record (policy `compact-capped-v1`, `final_notice_sha256`); attempts that compact
+  carry it in `attempt.json` `protocol.compaction`. The worker sets `PI_CONTEXT_POLICY=compact_capped` and the
+  `PI_*COMPACTION*` settings; `tb_agents/harness_agents.py` writes Pi's settings.json (auto-compaction on, the
+  reserve and kept tail); the guard (`tb_agents/pi_context_limit.py`, `COMPACTION_POLICY`) logs every compaction,
+  summary request (usage, `finish_reason`) and overflow answer to `pi-cont16k/compactions.jsonl`, and maps the final
+  text in `finish-notices.jsonl` (`notice: final_compaction`; every line of such an attempt carries its `window`).
+  The export gives each window its own segment (summary message at zero loss, `retained_event_ids` from the
+  compaction's `firstKeptEntryId`); `sft_qwen35/prepare.py --compaction-windows` makes one training record per window.
+  Several samples of one task under different protocols: one campaign per protocol over the same task list (the
+  controller assigns protocols per task source, not per sample), the second running on the first's engines
+  (`[serving] adopt_ops`, same context and output limits). The attempt's agent timeout is unchanged (6 h) although
+  it may now span three windows. A window must exceed `reserve_tokens + keep_recent_tokens + a summary` (52,768 with
+  the defaults; else the kept context alone fills it and Pi ends with an overflow it cannot compact away), checked for
+  the campaign, every override and every smoke `context_window`: the usual capped smoke's 32,768 is refused, use
+  65,536.
 
 ## Design rules (each from an incident in the per-teacher campaigns)
 
 * **Separate jobs.** Serving, the controller and workers are independent HTCondor jobs, so a
   controller restart (code reload, node loss) never kills a rollout; a lost worker or replica
-  only interrupts its own attempts, which are kept as truncated data.
+  only interrupts its own attempts, which are kept as truncated data. To reload worker code, removing the worker
+  jobs marks every live attempt `WorkerInterrupted`. Those without model output are re-dispatched. The usable ones
+  count toward their task's target (`train.count_interrupted_usable`, default true), so the task is not retried and
+  keeps a truncated trace. In swebenchpro compact-s1 (2026-12-04), 40 of 400 two-minute-old attempts ended this way.
+  Restart workers while attempts are young, or freeze `count_interrupted_usable = false` for a campaign that will be
+  upgraded live.
 * **Single publisher.** The controller records an attempt in `controller/state.json` before
   writing `ops/workers/<i>/inbox/<uid>.json`; completion is `raw/<uid>/worker-result.json`.
   Ownership uses mkdir leases (Lustre has no `flock`).
@@ -424,6 +585,21 @@ the old limits. Re-preparing such a campaign with this checkout is refused (`fre
   services (`api.lab.internal`) in `/etc/hosts` from the agent's shell after the agent started, so the per-exec
   `/etc/hosts` names never reached its environment and the package proxy refused them (S1 traces). The proxy's 403
   for a local host says to connect directly.
+* **Online-to-offline phase switches** (harbor_ns since #730, 2026-12-04). A task whose `[environment]` sets no
+  network mode starts online and goes offline per phase (`[agent]` / `[verifier] network_mode`, e.g. all of DeepSWE
+  v1.1). Its proxy variables are now rewritten at each switch by the rules of an offline start: synth workers
+  (`HARBOR_NS_OFFLINE_BYPASS=1`) get the offline `no_proxy`, `harbor.package_proxy` the in-sandbox proxy, and
+  `harbor.offline_no_proxy` none. Before #730 the online cluster proxy variables stayed. This is a behaviour change
+  for any campaign prepared from main after #730, so a re-run differs from older traces there. Campaigns frozen
+  earlier import their own repo and keep the old behaviour. `harbor.offline_bypass = false` keeps the online
+  `no_proxy` offline too, so the old environment comes back exactly. ev2-deepswe probe: agent env, /etc/environment
+  and verifier env are identical to code from before #730.
+* **musl (Alpine) task images** (`harbor.musl_compat`, off by default). Pi's Node is a glibc binary. With this key set,
+  the worker exports `PI_MUSL_COMPAT=1`, and PiCont16kCached then runs Pi's Node through the checksummed private
+  glibc loader (tb_agents/pi_musl_compat.py) on any x86_64-musl sandbox. Without the key, only TB 2.1's task-scoped
+  class (PiCont16kEnvClockMuslCompat) does. The Pi bundle is unchanged, and glibc sandboxes are unaffected. The
+  variable is never inherited from the worker's environment. ev2 SWE-bench Pro V2 sets the key for its Alpine images
+  (15 of its 100 eval tasks); without it those attempts fail before the agent starts.
 * **Cluster proxy.** proxy.internal:8080 fails at ~1.5-3k concurrent sandboxes. `admission.proxy_probe` stops new attempts
   while apt/PyPI/astral.sh fail through it; `harbor.verifier_toolchain` runs pytest verifiers offline
   (`synth/verifier_toolchain.py`); `verifier_infra_retries` re-run only verifiers whose tests never started.

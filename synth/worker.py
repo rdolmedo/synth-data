@@ -19,8 +19,8 @@ import subprocess
 import tarfile
 import time
 
-from .common import PROXY_ENV, REPO, append_jsonl, atomic, best_effort, read
-from . import sandbox_limits
+from .common import PROXY_ENV, REPO, append_jsonl, atomic, atomic_text, best_effort, read
+from . import collect_snapshot, sandbox_limits
 from .config import Campaign, effective_protocol
 from .memory_guard import MemoryGuard
 from .package_proxy import DEFAULT_ALLOW as PACKAGE_PROXY_HOSTS, PIP_INDEX as PACKAGE_PROXY_PIP_INDEX, \
@@ -31,6 +31,7 @@ from tb_agents import hung   # the hung-session watchdog pi_eval runs (#531: one
 HUNG_TICK_SEC = 60.0   # one watchdog check per attempt per minute, as pi_eval (a few globs and one local HTTP call)
 
 HEARTBEAT_SECONDS = 15
+INBOX_CORRUPT_GRACE_SEC = 60   # a 0-byte / truncated inbox file older than this is removed (re-published)
 
 
 def apply_stack_limit(kib):
@@ -53,6 +54,8 @@ def apply_stack_limit(kib):
 
 
 FINISH_ENV = ('PI_FINISH_WARN_AT', 'PI_FINISH_RESERVE', 'PI_FINISH_STICKY')
+COMPACTION_ENV = ('PI_MAX_COMPACTIONS', 'PI_FINAL_COMPACTION_TEXT', 'PI_COMPACTION_RESERVE', 'PI_COMPACTION_KEEP_RECENT',
+                  'PI_SUMMARY_MAX_TOKENS')
 
 
 def attempt_env(campaign, item, base, attempt_dir=None):
@@ -116,6 +119,38 @@ def attempt_env(campaign, item, base, attempt_dir=None):
         env['PI_FINISH_WARN_AT'], env['PI_FINISH_RESERVE'] = str(fn['warn_at']), str(fn['reserve'])
         if fn.get('sticky'):
             env['PI_FINISH_STICKY'] = '1'
+    # #708 capped compaction (tb_agents/pi_context_limit.py COMPACTION_POLICY), from the frozen protocol. As for the
+    # notice, off is explicit: nothing in the worker's own environment turns it on.
+    for k in COMPACTION_ENV:
+        env.pop(k, None)
+    if env.get('PI_CONTEXT_POLICY') == 'compact_capped':
+        env.pop('PI_CONTEXT_POLICY')
+    compaction = effective.get('compaction')
+    if compaction:
+        env.update({'PI_CONTEXT_POLICY': 'compact_capped', 'PI_MAX_COMPACTIONS': str(compaction['max']),
+                    'PI_FINAL_COMPACTION_TEXT': compaction['final_notice'],
+                    'PI_COMPACTION_RESERVE': str(compaction['reserve_tokens']),
+                    'PI_COMPACTION_KEEP_RECENT': str(compaction['keep_recent_tokens']),
+                    'PI_SUMMARY_MAX_TOKENS': str(compaction['summary_max_tokens'])})
+    # ev2 D1 patch snapshots at an official, shorter time limit (tb_agents/patch_snapshot.py), from the frozen protocol
+    for k in ('PI_PATCH_SNAPSHOT_AT_SEC', 'PI_PATCH_SNAPSHOT_CMD', 'PI_PATCH_SNAPSHOT_TIMEOUT_SEC', 'PI_PATCH_SNAPSHOT_OFFSET_SEC'):
+        env.pop(k, None)
+    snapshot = protocol.get('patch_snapshot')
+    if snapshot:
+        env['PI_PATCH_SNAPSHOT_AT_SEC'] = ','.join(str(t) for t in snapshot['at_sec'])
+        if snapshot.get('command'):   # else per task from its collect hooks (collect_artifacts; Worker.run)
+            env['PI_PATCH_SNAPSHOT_CMD'] = snapshot['command']
+        env['PI_PATCH_SNAPSHOT_TIMEOUT_SEC'] = str(snapshot['timeout_sec'])
+    # ev2 two-arm evals (synth/branch.py, tb_agents/pi_branch.py): from the controller's item only
+    for k in ('PI_BRANCH_RECORD', 'PI_BRANCH_REPLAY', 'PI_BRANCH_PACE', 'PI_BRANCH_PACE_CAP', 'PI_BRANCH_EXACT'):
+        env.pop(k, None)
+    if item.get('branch_record'):
+        env['PI_BRANCH_RECORD'] = item['branch_record']
+    if item.get('branch_replay'):
+        env['PI_BRANCH_REPLAY'] = item['branch_replay']
+        env['PI_BRANCH_PACE'] = str(item.get('branch_pace', 1.0))
+        env['PI_BRANCH_PACE_CAP'] = str(item.get('branch_pace_cap', 600.0))
+        env['PI_BRANCH_EXACT'] = '1' if item.get('branch_exact', True) else '0'
     # sandbox memory guard and disk cap (synth.sandbox_limits; campaigns frozen without them keep the old rules)
     sandbox_limits.attempt_env(env, harbor, item['task'], attempt_dir or campaign.root_for(item['kind']) / 'raw' / item['id'])
     return env
@@ -150,6 +185,11 @@ class Worker:
         # sandboxes found https_proxy in env and spent turns trying it)
         if harbor.get('offline_no_proxy'):
             self.env['HARBOR_NS_OFFLINE_NO_PROXY'] = '1'
+        # harbor.musl_compat (ev2 SWE-bench Pro V2: Alpine task images): Pi's Node runs through the checksummed private
+        # glibc loader on x86_64-musl sandboxes (tb_agents/pi_musl_compat.py). Off is explicit (never inherited).
+        self.env.pop('PI_MUSL_COMPAT', None)
+        if harbor.get('musl_compat'):
+            self.env['PI_MUSL_COMPAT'] = '1'
         # harbor.package_proxy: offline sandboxes reach the package registries only (synth.package_proxy)
         if harbor.get('package_proxy'):
             self.env['HARBOR_NS_OFFLINE_PROXY_URL'] = PACKAGE_PROXY_URL
@@ -165,8 +205,11 @@ class Worker:
         self.env.setdefault('HARBOR_NS_BUILD_CPUS', str(harbor.get('build_cpus', 4)))
         self.env.setdefault('HARBOR_NS_BUILD_MEM_GB', str(harbor.get('build_mem_gb', 24)))
         # harbor_ns on main (#480) keeps aa-evals'/eval's offline no_proxy; synth keeps its own: offline sandboxes whose
-        # no_proxy covers private names and ranges and the image's /etc/hosts names (harbor_ns.sandbox.OFFLINE_DOMAINS)
-        self.env.setdefault('HARBOR_NS_OFFLINE_BYPASS', '1')
+        # no_proxy covers private names and ranges and the image's /etc/hosts names (harbor_ns.sandbox.OFFLINE_DOMAINS).
+        # harbor.offline_bypass = false keeps the online no_proxy offline too. Since #730 the offline rules also apply
+        # when a sandbox started online goes offline for a phase (DeepSWE v1.1), so a campaign that must match one
+        # prepared before #730 sets it false (ev2-deepswe arm C vs arm F: identical agent and verifier env, probe).
+        self.env.setdefault('HARBOR_NS_OFFLINE_BYPASS', '1' if harbor.get('offline_bypass', True) else '0')
         # #171: HTCondor jobs run with an unlimited stack, where Docker (Terminal-Bench's runtime) gives 8 MiB. harbor, its
         # sandboxes and build steps inherit this process's soft limit, so a runaway recursion in a task gets its SIGSEGV
         # instead of growing until the worker job is held at its memory limit (m1-hero: a round job held at 392 GB from a
@@ -184,6 +227,8 @@ class Worker:
                                      log=lambda event: best_effort(append_jsonl, self.home / 'memory-guard.jsonl',
                                                                    {**event, 'job_id': self.job_id, 'host': self.host}))
         self.admission_held_logged = 0
+        self.inbox_errors = {}   # inbox file name -> when its read error was last logged
+        self.inbox_bad = {}      # inbox file name -> when it first failed to parse
         (self.scr / 'tmp').mkdir(exist_ok=True)
         (self.scr / 'agent-state').mkdir(exist_ok=True)
         (self.home / 'inbox').mkdir(parents=True, exist_ok=True)
@@ -243,7 +288,14 @@ class Worker:
             link.symlink_to(self.scr / task_kind / 'tasks' / item['task'])
         env = attempt_env(self.campaign, item, self.env, out)
         env['PI_CONTEXT_STATE'] = str(self.state_file(uid))  # the agent's KV footprint, for admission
+        if item.get('endpoint_file'):   # [serving] external: the guard follows this file (Controller.follow_external)
+            if not (out / 'endpoint.txt').exists():
+                atomic_text(out / 'endpoint.txt', item['endpoint'] + '\n')
+            env['PI_CONTEXT_BACKEND_FILE'] = str(out / 'endpoint.txt')
         task_dir = self.scr / task_kind / 'tasks' / item['task']
+        # [protocol] patch_snapshot.collect_artifacts: the snapshot command is the task's own collect hooks
+        # (synth/collect_snapshot.py); no such hook, no snapshot
+        collect_snapshot.attempt_env(env, self.campaign.protocol.get('patch_snapshot'), task_dir / 'task.toml')
         toolchain = self.campaign.config.get('harbor', {}).get('verifier_toolchain')
         if toolchain:  # offline verifier toolchain + wrapper (synth/verifier_toolchain.py); never blocks the attempt
             prep = await asyncio.to_thread(self.prepare_verifier, task_dir, toolchain, uid)
@@ -417,6 +469,64 @@ class Worker:
             if self.package_cache is not None:
                 await self.package_cache.close()
 
+    def inbox(self):
+        """The inbox items to start, in name order: not active and without a worker-result.json. It never ends the
+        worker: on 2026-12-04 one unguarded read (a Lustre EIO) killed a 48-slot worker and its 46 live attempts (ev2
+        SWE-bench Pro, OwnedWorkerLost). A file this worker cannot read now (OSError) is read again on the next scan.
+        One that does not parse to an item (0 bytes or truncated, left by an EIO: publishing is atomic, so it stays
+        that way) is removed after INBOX_CORRUPT_GRACE_SEC, and the controller publishes it again."""
+        try:
+            paths = sorted((self.home / 'inbox').glob('*.json'))
+        except OSError as exc:
+            self.inbox_unreadable('inbox/', exc)
+            return
+        for path in paths:
+            if path.stem in self.active:   # inbox files are <id>.json (Controller.publish_inbox): no read
+                continue
+            try:
+                item = read(path)
+                if item is None:   # gone since the listing
+                    continue
+                if not isinstance(item, dict) or not isinstance(item.get('id'), str) or 'kind' not in item:
+                    raise ValueError(f'not an inbox item: {str(item)[:80]}')
+                if item['id'] in self.active:
+                    continue
+                if (self.campaign.root_for(item['kind']) / 'raw' / item['id'] / 'worker-result.json').exists():
+                    continue
+            except OSError as exc:
+                self.inbox_unreadable(path.name, exc)
+                continue
+            except ValueError as exc:   # JSONDecodeError, UnicodeDecodeError, not an item
+                self.inbox_corrupt(path, exc)
+                continue
+            self.inbox_bad.pop(path.name, None)
+            yield item
+
+    def inbox_unreadable(self, name, exc):
+        now = time.time()
+        if now - self.inbox_errors.get(name, 0) >= 300:
+            self.inbox_errors[name] = now
+            print(f'{time.strftime("%H:%M:%S")} inbox: cannot read {name} now ({exc!r}); reading it again on the '
+                  f'next scan', flush=True)
+
+    def inbox_corrupt(self, path, exc):
+        """Removes an inbox file that has not parsed for INBOX_CORRUPT_GRACE_SEC: the controller re-publishes a live
+        attempt's missing inbox file (every 20 loops), and nothing else would ever repair it."""
+        age = time.time() - self.inbox_bad.setdefault(path.name, time.time())
+        if age < INBOX_CORRUPT_GRACE_SEC:
+            self.inbox_unreadable(path.name, exc)
+            return
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            pass
+        except OSError as unlink_exc:
+            self.inbox_unreadable(path.name, unlink_exc)
+            return
+        self.inbox_bad.pop(path.name, None)
+        print(f'{time.strftime("%H:%M:%S")} inbox: removed {path.name}, unparseable for {age:.0f} s ({exc!r}); '
+              f'the controller publishes it again', flush=True)
+
     async def loop(self):
         self.stage()
         last_beat = 0
@@ -438,14 +548,9 @@ class Worker:
                       f'{self.guard.last["unreclaimable"] / 2**30:.1f} GiB of {self.guard.last["budget"] / 2**30:.1f} GiB '
                       f'is held', flush=True)
             if admits and not self.stopping and not stop.exists() and not (self.campaign.ops / 'protocol-defect.json').exists():
-                for path in sorted((self.home / 'inbox').glob('*.json')):
+                for item in self.inbox():
                     if len(self.active) >= self.slots:
                         break
-                    item = read(path)
-                    if item is None or item['id'] in self.active:
-                        continue
-                    if (self.campaign.root_for(item['kind']) / 'raw' / item['id'] / 'worker-result.json').exists():
-                        continue
                     self.active[item['id']] = {'item': item}
                     self.active[item['id']]['task'] = asyncio.create_task(self.run(item))
                     await asyncio.sleep(1)

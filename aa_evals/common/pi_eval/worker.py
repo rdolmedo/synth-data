@@ -14,11 +14,20 @@ RUN/queue/admission.json fresh. Here this process does both from the run's confi
   left for pi_idle_exit_sec,
   exits and writes `exited: idle-no-credit` in its heartbeat file, so the dispatcher does not take the lane for dead
   and grows it back when credit returns. eval_q35's own exit: 5 min after the queue is fully claimed (#531; was 15).
+- endpoint-gone exit (dispatcher runs with autoscale, like the idle exit): a worker with nothing running whose endpoint
+  has been down for ENDPOINT_GONE_SEC (a dispatcher lane outlived its released server with retries still queued)
+  re-checks the endpoint, then leaves under the run's claim lock and writes `exited: endpoint-gone`; the dispatcher
+  regrows such a lane only once its registry is alive again. Before this, such workers polled for days, holding their
+  CPUs (ab-decouple 11-26..28: 3 x 4 cores ~2 days). Runs without a dispatcher keep their workers (nothing would
+  grow them back after a long outage).
 - claim packing (#531, run config pack_claims): scarce work goes to the fullest claiming workers (claim_pack.py).
 - hung-session watchdog (#531 A5, run config hung_watchdog): an attempt whose Pi session is hung ends as
   infrastructure failure `hung_session` (same-seed retry): the response-budget guard's sticky accounting failure, no
   progress on its oldest unanswered request for stall_sec, or Pi idle (no request in flight, no tool running) for
   idle_sec (hung.py).
+- packing (#706): the worker that finds the run complete scores it (items.jsonl, summary.json), then submits the job
+  that packs it once it is quiet (tbshared/runpack.py on_finish; config "runpack": {"auto": false} opts out). A worker
+  never starts on a packed run.
 Everything else is eval_q35's worker: claims, same-seed infrastructure retries, Pi 1.2.0 pi-cont16k through
 gen/run_harbor.sh in harbor_ns, classification. Additions per run config: harbor_ns multi-uid (HARBOR_NS_MULTIUID=1),
 an environment class (--env), the environment-clock cap (envclock_mult), and the oracle agent (agent: oracle).
@@ -31,6 +40,7 @@ import hashlib
 import json
 import importlib.util
 import os
+import random
 import shutil
 import signal
 import socket
@@ -39,7 +49,7 @@ import time
 import urllib.request
 from pathlib import Path
 
-from aa_evals.common import diskcap
+from aa_evals.common import diskcap, runpack
 from aa_evals.common.harbor_mswea import endpoint as registry
 from aa_evals.common.pi_eval import hung, model_input, task_agents, task_environment
 
@@ -53,6 +63,8 @@ REAP_EVERY = 120
 IDLE_EVERY = 20    # s between idle-exit checks
 ORPHAN_SEC = 180   # an active claim with no heartbeat this long belongs to a lost worker: stay to reap it
 STALE_SEC = 1200   # eval_q35/admission.py --stale-sec default
+ENDPOINT_GONE_SEC = 3600   # endpoint down this long with nothing running: the server is gone, leave (a restart takes ~15 min)
+GONE_EVERY = 60
 _q35_wrap_verifier = q35.wrap_verifier
 
 
@@ -102,14 +114,20 @@ def alive(url: str, timeout: float = 20) -> bool:
 
 
 def gate_queued_new(url: str, timeout: float = 10) -> int | None:
-    """New conversations waiting at an admission gate (aa_evals/qwenserve/gate.py GET /gate/status), None if unknown."""
+    """New conversations that must wait at an admission gate (aa_evals/qwenserve/gate.py GET /gate/status): queued_new
+    beyond the room its engine admits now (gate_wait.waiting_new; a replica with room is not held), None if unknown."""
+    from aa_evals.qwenserve.gate_wait import waiting_new
     base = url.rstrip('/').removesuffix('/v1')
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
         with opener.open(base + '/gate/status', timeout=timeout) as r:
-            return int(json.load(r).get('queued_new') or 0)
+            return waiting_new(json.load(r))
     except (OSError, ValueError, TypeError, AttributeError):
         return None
+
+
+DP_PIN_WAIT_S = 15.0    # --dp-rank-choice least_loaded: the longest a pin waits for the run's pin lock
+DP_PIN_STALE_S = 30.0   # a pin lock this old belongs to a dead holder
 
 
 class PiEvalWorker(q35.Worker):
@@ -130,6 +148,7 @@ class PiEvalWorker(q35.Worker):
         self.ok = False
         self.gate_host = None
         self.idle_exit_sec, self.idle_exited, self.leaving = 0.0, False, False
+        self.down_since, self.gone_exited = None, False   # endpoint-gone exit
         self.started_at, self.claimed_any = time.time(), False   # idle exit waits for the first claim (idle_state)
         if self.config.get('dispatch'):   # #344 dispatcher: claims only within its start credit (pilane.py)
             from aa_evals.common.dispatch.pilane import credit_claim
@@ -157,6 +176,15 @@ class PiEvalWorker(q35.Worker):
                 raise SystemExit('a run takes its start credit from the #344 dispatcher or from tbsched, not both')
             from aa_evals.common.pi_eval import sched_router
             self.sched = sched_router.install(self, raw_claim=raw_claim, log=q35.log)
+            if self.sched is not None:   # its credit path claims through the raw State.claim: pin the DP rank there too
+                sched_claim = self.state.claim
+
+                def claim_then_dp_rank(worker, tasks_available):
+                    k = sched_claim(worker, tasks_available)
+                    if k is not None:
+                        self.claim_dp_rank(k)   # idempotent: the old rules' replica_claim may have pinned it already
+                    return k
+                self.state.claim = claim_then_dp_rank
         # #531 claim packing (run config pack_claims, new runs): scarce work goes to the fullest live workers, so the
         # others empty out and leave by the idle exits below; off when the tbsched router governs the run
         from aa_evals.common.pi_eval import claim_pack
@@ -183,7 +211,17 @@ class PiEvalWorker(q35.Worker):
                         raise ValueError('current launch differs from frozen Pi model input')
                 except (ValueError, KeyError, TypeError) as exc:
                     usable, why = False, str(exc)
-            if usable:
+            if usable and c.get('replica_choice') == 'least_loaded':
+                # an aggregate registry lists only live servers (its writer probes them): claim while any is listed;
+                # probing each of them here would let one saturated API server pause every claim
+                self.loads = dict((ep or {}).get('load') or {})
+                self.url_info = dict((ep or {}).get('url_info') or {})
+                op = (ep or {}).get('open')   # URLs under the aggregate's per-server ceiling (None: no ceiling)
+                self.open_urls = [u for u in urls if u in set(op)] if op is not None else list(urls)
+                self.pinned_since = {}
+                ok = bool(urls)
+                why = '' if ok else 'no server listed'
+            elif usable:
                 ok = bool(urls) and all(alive(u) for u in urls)
                 why = '' if ok else 'endpoint not answering'
         if ok:
@@ -201,6 +239,7 @@ class PiEvalWorker(q35.Worker):
         if ok != self.ok:
             q35.log(f'endpoint {"up: " + ", ".join(urls) if ok else "DOWN (" + why + "): not claiming"}')
         self.ok = ok
+        self.down_since = None if ok else (getattr(self, 'down_since', None) or time.time())
         # Behind an admission gate (registry "gate": true) a new conversation's first request waits at the gate with
         # no response bytes, and Pi's 30-min idle timeout would fire on that queueing (overnight.md CUTOFF and
         # TIMEOUT rules: gate queue time never counts against a request). So no attempt starts on a replica whose gate
@@ -211,7 +250,10 @@ class PiEvalWorker(q35.Worker):
         # on in the run's order (longest predicted first). c30 Qwen3.8 Xhigh (2 replicas): one SciCode client filled
         # replica 2's gate while replica 1 had room, and every Pi lane paused ~50 min.
         hold, held_idx = '', []
-        if ok and c.get('agent') != 'oracle':
+        least = c.get('replica_choice') == 'least_loaded'
+        if ok and least and not getattr(self, 'open_urls', urls):
+            hold = 'every server at its session ceiling (aggregate registry)'
+        if ok and c.get('agent') != 'oracle' and not (least and not (ep or {}).get('gate')):
             # probe every replica: harbor_mswea's endpoint record drops the registry's "gate" flag, and an engine
             # without a gate has no /gate/status (None)
             queued = [gate_queued_new(u) for u in urls]
@@ -224,6 +266,8 @@ class PiEvalWorker(q35.Worker):
             if note != getattr(self, 'gate_note', ''):
                 q35.log(f'admission: {note or "gate clear"}')
             self.gate_note = note
+            self.hold = hold
+        if least:
             self.hold = hold
         self.held_urls = frozenset(urls[i] for i in held_idx) if held_idx and not hold else frozenset()
         ctl = q35.read(self.run / 'control.json', {}) or {}   # live overrides: {"max_in_flight": N, "burst": N}
@@ -238,11 +282,13 @@ class PiEvalWorker(q35.Worker):
             'writer': self.name, **({'tbsched': True} if governed else {})})
 
     def replica_claim(self, inner):
-        """State.claim, then pin the claimed attempt to its replica (pin)."""
+        """State.claim, then pin the claimed attempt to its replica (pin) and, with dp_rank_choice 'least_loaded', to a
+        DP rank of it (claim_dp_rank). Runs in the claim thread, off the event loop."""
         def claim(worker, tasks_available):
             k = inner(worker, tasks_available)
             if k is not None:
                 self.pin(k)
+                self.claim_dp_rank(k)
             return k
         return claim
 
@@ -252,6 +298,10 @@ class PiEvalWorker(q35.Worker):
         recorded in its claim dir (replica.json) for the run's other workers (turn_gate_host). Never raises: the
         attempt is already claimed (on any error it keeps its hashed replica)."""
         held, urls = self.held_urls, list(self.urls)   # one view: refresh may swap both meanwhile
+        if (getattr(self, 'config', None) or {}).get('replica_choice') == 'least_loaded' and urls:
+            room = set(getattr(self, 'open_urls', None) or urls)
+            return self.pin_least_loaded(k, [u for u in urls if u in room and u not in held]
+                                         or [u for u in urls if u not in held] or urls)
         if not held or not urls:
             return None
         try:
@@ -310,6 +360,142 @@ class PiEvalWorker(q35.Worker):
         except OSError as e:
             q35.log(f'stale-claim check failed: {e!r}')
 
+    def pin_least_loaded(self, k: str, urls: list) -> str | None:
+        """replica_choice 'least_loaded': the less loaded of two random URLs (power of two choices: no herd on one
+        server between registry refreshes), by the registry's load (running + waiting requests at its last poll) plus
+        the attempts this worker pinned there since; recorded in the claim dir as for a gate repin. Never raises."""
+        try:
+            since = getattr(self, 'pinned_since', None)
+            if since is None:
+                since = self.pinned_since = {}
+            loads = getattr(self, 'loads', {}) or {}
+            two = random.sample(urls, 2) if len(urls) > 1 else list(urls)
+            score = lambda u: float(loads.get(u, loads.get(u.removesuffix('/v1'), 0))) + since.get(u, 0)
+            url = min(two, key=score)
+            since[url] = since.get(url, 0) + 1
+            self.pinned[k] = url
+            info = (getattr(self, 'url_info', None) or {}).get(url)   # provenance: registry, job, numerics
+            q35.atomic(self.run / 'queue' / 'claims' / k / 'replica.json',
+                       {'url': url, 'why': 'least_loaded', 'load': {u: score(u) for u in two},
+                        **({'server': info} if info else {})})
+            return url
+        except Exception as e:  # noqa: BLE001
+            got = self.pinned.get(k)
+            q35.log(f'{k}: least-loaded pin failed ({e!r}): runs on {got or "its hashed replica"}')
+            return got
+
+    def dp_size_for(self, k: str) -> int:
+        """DP ranks behind attempt k's URL (dp.url_size: an aggregate member's launch.json, else the run's size)."""
+        from aa_evals.common.pi_eval import dp
+        c = self.config
+        return dp.url_size(self.url_for(k), getattr(self, 'url_info', None) or {}, c.get('registry_dir'),
+                           int(c['data_parallel_size']), self.__dict__.setdefault('_dp_cache', {}))
+
+    def claim_dp_rank(self, k: str) -> None:
+        """dp_rank_choice 'least_loaded' (Pi runs with data_parallel_size > 1): pin the claimed attempt to a DP rank
+        of its URL (pin_dp_rank), in the claim thread. Never raises: env() falls back to the hash."""
+        c = getattr(self, 'config', None) or {}
+        if (c.get('dp_rank_choice') or 'hash') != 'least_loaded' or int(c.get('data_parallel_size') or 1) <= 1 \
+                or (c.get('agent') or 'pi') != 'pi':
+            return
+        try:
+            n = self.dp_size_for(k)
+            url = self.url_for(k)
+            have = q35.read(self.run / 'queue' / 'claims' / k / 'dp_rank.json')
+            if n > 1 and not (have and have.get('url') == url and have.get('n') == n):
+                self.pin_dp_rank(k, url, n)
+        except Exception as e:  # noqa: BLE001
+            q35.log(f'{k}: least-loaded DP rank failed ({e!r}): uses its hashed rank')
+
+    def dp_rank_for(self, k: str, n: int) -> int:
+        """The vLLM DP rank (of n behind its URL) that attempt k's proxy sends every turn to (PI_DP_RANK, fixed at
+        the attempt's start), so its turns share one prefix cache: the hash of its key (q35.dp_rank, the default), or
+        with dp_rank_choice 'least_loaded' the rank claim_dp_rank recorded in its claim dir (dp_rank.json). One small
+        read on the event loop; a missing or mismatched record (the pin failed): the hash."""
+        if ((getattr(self, 'config', None) or {}).get('dp_rank_choice') or 'hash') != 'least_loaded':
+            return q35.dp_rank(k, n)
+        try:
+            rec = q35.read(self.run / 'queue' / 'claims' / k / 'dp_rank.json')
+            if rec and rec.get('url') == self.url_for(k) and rec.get('n') == n and 0 <= int(rec.get('rank', -1)) < n:
+                return int(rec['rank'])
+        except Exception as e:  # noqa: BLE001
+            q35.log(f'{k}: DP rank record unreadable ({e!r}): uses its hashed rank')
+        return q35.dp_rank(k, n)
+
+    def _dp_pin_lock(self):
+        """An mkdir lock (queue/dp_pin.lock) that serializes the run's least-loaded pins, so workers that claim at
+        once do not all see the same counts. Its `owner` file holds this holder's token; a lock older than
+        DP_PIN_STALE_S (holder died) is renamed aside before it is removed, so two waiters never both take it over;
+        after DP_PIN_WAIT_S the pin goes ahead unlocked. -> (lock, token), or (None, None) when unlocked."""
+        lock = self.run / 'queue' / 'dp_pin.lock'
+        token = f'{socket.gethostname()}.{os.getpid()}.{random.getrandbits(64):016x}'
+        t0 = time.time()
+        while time.time() - t0 < DP_PIN_WAIT_S:
+            try:
+                lock.mkdir()
+                (lock / 'owner').write_text(token)
+                return lock, token
+            except FileExistsError:
+                try:
+                    if time.time() - lock.stat().st_mtime > DP_PIN_STALE_S:
+                        aside = lock.with_name(f'dp_pin.lock.stale.{token}')
+                        lock.rename(aside)   # atomic: only one waiter wins it
+                        shutil.rmtree(aside, ignore_errors=True)
+                except OSError:
+                    pass
+                time.sleep(0.2)
+            except OSError:
+                return None, None
+        return None, None
+
+    @staticmethod
+    def _dp_pin_unlock(lock, token) -> None:
+        """Release the pin lock only if this holder still owns it (a slow holder's lock may have been taken over)."""
+        try:
+            if lock is not None and (lock / 'owner').read_text() == token:
+                shutil.rmtree(lock, ignore_errors=True)
+        except OSError:
+            pass
+
+    def pin_dp_rank(self, k: str, url: str, n: int) -> int:
+        """dp_rank_choice 'least_loaded': the rank behind `url` with the fewest live attempts of this run, i.e. active
+        claims (queue State.active) recorded on that URL and rank whose agent loop has not ended (phase not 'verifier'
+        / 'done'), under the run's pin lock; ties are broken at random. Recorded in the claim dir (dp_rank.json, with
+        the counts it saw). Records never change once written, so other claims' records are cached; only their
+        phases are read again. Each run balances its own attempts: suites that share a server balance separately."""
+        claims = self.run / 'queue' / 'claims'
+        state = getattr(self, 'state', None) or q35.State(self.run)
+        seen = self.__dict__.setdefault('_dp_records', {})
+        lock, token = self._dp_pin_lock()
+        try:
+            load = [0] * n
+            active = state.active()
+            for gone in set(seen) - active:
+                del seen[gone]
+            for other in active:
+                if other == k:
+                    continue
+                rec = seen.get(other)
+                if rec is None:
+                    rec = q35.read(claims / other / 'dp_rank.json')
+                    if rec:
+                        seen[other] = rec
+                if not rec or rec.get('url') != url or rec.get('n') != n:
+                    continue
+                if state.phase(other) in ('verifier', 'done'):
+                    continue
+                r = rec.get('rank')
+                if isinstance(r, int) and 0 <= r < n:
+                    load[r] += 1
+            low = min(load)
+            rank = random.choice([r for r, x in enumerate(load) if x == low])
+            rec = {'url': url, 'n': n, 'rank': rank, 'why': 'least_loaded', 'load': load}
+            q35.atomic(claims / k / 'dp_rank.json', rec)
+            seen[k] = rec
+            return rank
+        finally:
+            self._dp_pin_unlock(lock, token)
+
     def url_for(self, k: str) -> str:
         """The replica attempt k runs on: pinned at its claim (pin), else the hash of its task and attempt."""
         pinned = getattr(self, 'pinned', {})
@@ -335,6 +521,16 @@ class PiEvalWorker(q35.Worker):
     def env(self, k, task, attempt):
         e = super().env(k, task, attempt)
         c = self.config
+        if int(c.get('data_parallel_size') or 1) > 1:   # one DP rank of THIS attempt's server (dp.url_size): an
+            # aggregate member with fewer ranks never gets an out-of-range rank; size 1 / unknown: no pin
+            try:
+                n = self.dp_size_for(k)
+            except Exception:  # noqa: BLE001
+                n = 1
+            if n > 1:
+                e['PI_DP_RANK'] = str(self.dp_rank_for(k, n))
+            else:
+                e.pop('PI_DP_RANK', None)
         # #405 per-sandbox disk cap: eval_q35's env (super) sets it from the run config "diskcap" (run.py --diskcap,
         # default 3:30720; no key: off, DISKCAP_WITHOUT_KEY), summary to attempts/<key>/diskcap.json. The worker's own
         # environment never changes who the cap spares (aa_evals/common/diskcap.py), and with a "diskcap" in the run
@@ -418,7 +614,8 @@ class PiEvalWorker(q35.Worker):
 
     async def run_item(self, k):
         """eval_q35 Worker.run_item (origin/eval 26be496), verbatim except the endpoint (this attempt's replica) and the
-        first-claim flag."""
+        first-claim flag; both copies also carry the phase marker (#629: 'setup' first, 'done' after the outcome,
+        no endpoint_moved stop once the agent loop has ended)."""
         self.claimed_any = True   # (pi_eval) idle exit waits for a worker's first claim (idle_state)
         task, attempt, retry = q35.parse_key(k)
         root = self.run / 'attempts' / k
@@ -426,6 +623,7 @@ class PiEvalWorker(q35.Worker):
         shutil.rmtree(raw, ignore_errors=True)
         raw.mkdir(parents=True, exist_ok=True)
         root.mkdir(parents=True, exist_ok=True)
+        q35.atomic(root / q35.PHASE_FILE, {'phase': 'setup', 'at': time.time()})   # first: no stale marker of an earlier run
         single = q35.SCRATCH / 'single' / k
         single.mkdir(parents=True, exist_ok=True)
         if not (single / task).exists():
@@ -499,7 +697,8 @@ class PiEvalWorker(q35.Worker):
                     # The run's serving job moved (e.g. 4B H100 -> B200 takeover, or a restart elsewhere): the agent
                     # keeps calling the old endpoint (Pi's proxy waits out a dead backend for 30 min). Two checks a
                     # minute apart that it refuses connections end the attempt for a same-seed retry.
-                    gone = gone + 1 if await asyncio.to_thread(self.endpoint_gone, endpoint) else 0
+                    gone = gone + 1 if (self.agent_may_call_model(k)
+                                        and await asyncio.to_thread(self.endpoint_gone, endpoint)) else 0
                     if gone >= 2:
                         q35.log(f'{k}: endpoint {endpoint} gone (the run now serves at another endpoint); stopping')
                         stopped = 'endpoint_moved'
@@ -552,6 +751,7 @@ class PiEvalWorker(q35.Worker):
             outcome['stats']['end_state_agent'] = outcome['stats']['end_state']
             outcome['stats']['end_state'] = stopped if isinstance(stopped, str) else 'worker_stopped'
         q35.atomic(root / 'outcome.json', outcome)
+        q35.atomic(root / q35.PHASE_FILE, {'phase': 'done', 'at': time.time()})   # Harbor has exited (State.phase)
         if (self.state.q / 'done' / f'{k}.json').exists():
             q35.log(f'{k}: already resolved by the stale-claim monitor; outcome kept in {root}/outcome.json only')
         else:
@@ -707,6 +907,48 @@ class PiEvalWorker(q35.Worker):
                 q35.STOP = True
                 return
 
+    def endpoint_gone(self, now: float | None = None) -> bool:
+        """Nothing running and the endpoint down for ENDPOINT_GONE_SEC: the server will not come back for this worker."""
+        since = getattr(self, 'down_since', None)
+        return (not self.running and not self.ok and since is not None
+                and (now or time.time()) - since >= ENDPOINT_GONE_SEC)
+
+    def try_leave_gone(self) -> bool:
+        """Decide the endpoint-gone exit under the run's claim lock (as try_leave): nothing running and no active
+        claim of this worker (a claim being made right now holds the lock), then claims are refused (self.leaving)."""
+        lock = self.run / 'queue' / 'dispatch.lock'
+        try:
+            lock.mkdir()
+        except FileExistsError:
+            return False
+        try:
+            if self.running or not self.endpoint_gone():
+                return False
+            for k in self.state._names('claims') - self.state._names('done', '.json'):
+                if (q35.read(self.run / 'queue' / 'claims' / k / 'claim.json', {}) or {}).get('worker') == self.name:
+                    return False
+            self.leaving = True
+            return True
+        finally:
+            shutil.rmtree(lock, ignore_errors=True)
+
+    async def watch_endpoint(self):
+        while not q35.STOP:
+            await asyncio.sleep(GONE_EVERY)
+            if not self.endpoint_gone():
+                continue
+            try:
+                await asyncio.to_thread(self.refresh)   # decide on a fresh reading: the server may just be back
+                leave = await asyncio.to_thread(self.try_leave_gone)
+            except OSError:
+                leave = False
+            if leave:
+                q35.log(f'endpoint down {time.time() - self.down_since:.0f}s with nothing running: exiting '
+                        '(endpoint-gone; a dispatcher can grow the lane back if the server returns)')
+                self.gone_exited = True
+                q35.STOP = True
+                return
+
     def mark_exited(self, reason: str = 'idle-no-credit') -> None:
         """The dispatcher reads this. idle-no-credit: the lane lost this worker for lack of credit, it is not dead.
         no-claimable: eval_q35's exit with nothing left to claim; if the run's last worker then dies holding claims,
@@ -720,6 +962,8 @@ class PiEvalWorker(q35.Worker):
         gets here, or attempts still running). Only idle-no-credit and no-claimable make a dead lane revivable."""
         if self.idle_exited:
             return 'idle-no-credit'
+        if getattr(self, 'gone_exited', False):
+            return 'endpoint-gone'
         if self.running or q35.STOP or self.stop_requested():
             return None
         try:
@@ -733,10 +977,13 @@ class PiEvalWorker(q35.Worker):
         await asyncio.to_thread(self.refresh)
         keeper = asyncio.create_task(self.keep_admission())
         idler = asyncio.create_task(self.watch_idle()) if self.idle_exit_sec > 0 else None
+        gone = asyncio.create_task(self.watch_endpoint()) if self.idle_exit_sec > 0 else None   # dispatcher runs only
         try:
             await super().main()
         finally:
             keeper.cancel()
+            if gone is not None:
+                gone.cancel()
             if idler is not None:
                 idler.cancel()
         reason = self.exit_reason()
@@ -748,6 +995,8 @@ class PiEvalWorker(q35.Worker):
                 score.finalize(self.run)
             except Exception as e:   # scoring is re-runnable (run.py --score)
                 q35.log(f'scoring failed: {e!r}')
+            else:   # #706: a finished run is packed by a job that waits until it is quiet (never raises)
+                runpack.on_finish(self.run, log=q35.log, cfg=self.config)
 
 
 def main():
@@ -755,6 +1004,8 @@ def main():
     ap.add_argument('--run', required=True)
     ap.add_argument('--slots', type=int, default=32)
     a = ap.parse_args()
+    if runpack.is_packed(a.run):   # its queue and attempts are in _packed.zip (#706): nothing to claim
+        raise SystemExit(str(runpack.PackedRunError(a.run, 'a worker')))
 
     def stop(sig, frame):
         q35.STOP = True

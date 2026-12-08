@@ -149,6 +149,25 @@ def request_body(gen: dict) -> dict:
     return {k: v for k, v in gen.items() if not k.startswith('_')}
 
 
+POOL_MARGIN = 64   # threads beyond the lane's possible in-flight: items between their slot and their row (judging)
+
+
+def pool_size(n_todo: int, lane: bool, lane_budget: int | None, concurrency: int, stage: str = 'generate') -> int:
+    """Worker threads for the item pool. Without a lane, --concurrency (unchanged). With a dispatch lane in the generate
+    stage, the most this lane can have in flight (the dispatcher's budget ceiling, or --concurrency if larger) +
+    POOL_MARGIN, never one thread per item: in a 1-CPU client ~875 threads (one per remaining item, each polling its
+    lane slot) GIL-convoyed and starved the lane heartbeat, so the dispatcher withdrew the credit and the server idled
+    (#604). Items are submitted in the lane's start order (longest predicted first), so the cap changes no start
+    order; lane.expect() still announces every pending item. Other stages keep one thread per item (up to 1024): there
+    a pool thread also judges, and a slow judge holding capped threads would leave granted credit unspent."""
+    if not lane:
+        return max(1, int(concurrency or 1))
+    if stage != 'generate':
+        return max(1, min(n_todo, 1024))
+    cap = max(int(lane_budget or 0), int(concurrency or 0)) + POOL_MARGIN
+    return max(1, min(n_todo, 1024, cap))
+
+
 class Writer:
     """items.jsonl is append-only during a run; the last row per (item_id, repeat) wins."""
 
@@ -557,15 +576,17 @@ def main(argv=None) -> int:
     deadline = t0 + args.deadline_s if args.deadline_s else None
     cut = False
     lane = None
+    lane_budget = None
     if args.dispatch and args.stage != 'grade' and todo:
         from aa_evals.common.dispatch.lane import open_dispatch
-        lane, pred, _ = open_dispatch(args.dispatch, 'omniscience', run_dir)
+        lane, pred, lane_rec = open_dispatch(args.dispatch, 'omniscience', run_dir)
+        lane_budget = lane_rec.get('budget_ceiling') or lane_rec.get('budget')
         ctx.update(lane=lane, pred=pred)
         todo.sort(key=lambda t: -pred(t[0]['item_id']))   # the pool starts them in this order
         # announce only the attempts that will call the model (not a stored answer awaiting its judge)
         lane.expect([(f"{t[0]['item_id']}.r{t[1]}", t[0]['item_id'], pred(t[0]['item_id'])) for t in todo
                      if not (t[2] or {}).get('answer_record') and answers_from is None])
-    pool = cf.ThreadPoolExecutor(max_workers=min(len(todo), 1024) or 1 if lane else args.concurrency)
+    pool = cf.ThreadPoolExecutor(max_workers=pool_size(len(todo), lane is not None, lane_budget, args.concurrency, args.stage))
     task_of = {pool.submit(process, t, ctx): t for t in todo}
     pending = set(task_of)
     while pending:

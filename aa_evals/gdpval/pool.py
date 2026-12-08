@@ -30,6 +30,7 @@ from pathlib import Path
 
 from aa_evals.gdpval import elo
 from aa_evals.gdpval import tasks as T
+from aa_evals.common import runpack   # packed runs (#706) read from their zip
 from aa_evals.gdpval.run import PREP, RUNS, aa_reference, key, load_outcomes, now, read_jsonl
 
 POOLS = RUNS / '_pools'
@@ -43,7 +44,7 @@ def finished(run_id: str) -> dict[str, list[int]]:
     outs = load_outcomes(run_dir, keys)
     by_task: dict[str, list[int]] = {}
     for k in keys:
-        if outs.get(k, {}).get('status') == 'ok' and (run_dir / 'attempts' / k / 'render' / 'manifest.json').exists():
+        if outs.get(k, {}).get('status') == 'ok' and runpack.exists(run_dir / 'attempts' / k / 'render' / 'manifest.json'):
             tid, rep = k.rsplit('__r', 1)
             by_task.setdefault(tid, []).append(int(rep))
     return by_task

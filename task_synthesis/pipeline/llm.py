@@ -1,6 +1,7 @@
 """OpenAI-compatible client over a task_synthesis.serve endpoint (all DP ranks, least-loaded first)."""
 import asyncio
 import json
+from pathlib import Path
 import random
 import time
 
@@ -31,17 +32,28 @@ async def wait_healthy(name, timeout=3 * 3600):
     by '+' (a pool: healthy once any member is)."""
     t0 = time.time()
     while time.time() - t0 < timeout:
-        for n in name.split('+') if not name.startswith('http') else [name]:
+        members, root = pool_members(name) if name.endswith('.json') else (None, None)
+        for n in members if members is not None else name.split('+') if not name.startswith('http') else [name]:
             try:
                 if n.startswith('http'):
                     await asyncio.to_thread(url_info, n)
                     return
-                if serving.endpoint(n) is not None:   # fresh and healthy (tbshared.serving)
+                if serving.endpoint(n, root) is not None:   # fresh and healthy (tbshared.serving)
                     return
             except (OSError, ValueError, KeyError):
                 pass
         await asyncio.sleep(30)
     raise RuntimeError(f'{name}: no healthy endpoint after {timeout}s')
+
+
+def pool_members(path):
+    """A pool file {"names": [...], "registry": root} (e.g. /data/aai/tbench/tasksynth/ds-pool.json, whose members
+    rotate: a replacement server gets a new name) -> (names, root); ([], None) while it is unreadable."""
+    try:
+        data = json.loads(Path(path).read_text())
+        return [str(n) for n in data.get('names', [])], data.get('registry')
+    except (OSError, ValueError, AttributeError):
+        return [], None
 
 
 class Endpoint:
@@ -53,6 +65,8 @@ class Endpoint:
         request and replies run to ~100k tokens: the old 1 h cut 14% of generator replies (#25 d2/d3 rounds, ~23% of
         generator decode thrown away) and left trace-judge passes waiting hours on their longest verdicts."""
         self.name, self.path = name, serving.path(name)
+        self.pool_file = name if name.endswith('.json') else None   # a rotating pool (pool_members)
+        self.seen = []        # pool members ever listed: a member that leaves the list is retiring
         info = self._read()
         self.model = info['served_name']
         overrides = dict(info.get('request', {}).get('overrides', {}))
@@ -62,8 +76,9 @@ class Endpoint:
         # the openai client pools at most 1,000 connections; requests beyond that queue silently for one (a judge at
         # concurrency 3000 on a two-server pool ran ~2,000 requests), so size each client's pool to the slots
         self._limits, self._timeout = httpx.Limits(max_connections=n, max_keepalive_connections=n), timeout
-        self.clients = {u: self._client(u) for u in info['urls']}
-        self.load = {u: 0 for u in info['urls']}
+        self.retiring = set(info.get('retiring', []))   # sessions pinned there stay; no new ones
+        self.clients = {u: self._client(u) for u in info['urls'] + sorted(self.retiring)}
+        self.load = {u: 0 for u in self.clients}
         self.dp = dict(info.get('dp', {}))
         self.slots = asyncio.Semaphore(n)
         self.refreshed = time.time()
@@ -80,7 +95,8 @@ class Endpoint:
         self.refreshed = time.time()
         try:
             info = self._read()
-            urls = info['urls']
+            self.retiring = set(info.get('retiring', []))
+            urls = info['urls'] + sorted(self.retiring)
         except (OSError, ValueError, KeyError, RuntimeError):
             return
         self.dp.update(info.get('dp', {}))
@@ -94,6 +110,22 @@ class Endpoint:
     def _read(self):
         if self.name.startswith('http'):
             return url_info(self.name)
+        if self.pool_file:   # a rotating pool: the listed fresh members take sessions, unlisted fresh ones retire
+            names, root = pool_members(self.pool_file)
+            self.seen += [n for n in names if n not in self.seen]
+            infos, retiring = [], []
+            for n in self.seen:
+                try:
+                    (infos if n in names else retiring).append(Endpoint._read_one(serving.path(n, root)))
+                except (OSError, ValueError, KeyError, RuntimeError):
+                    pass   # stopped, stale or not started yet
+            if not infos:
+                raise RuntimeError(f'{self.name}: no healthy listed member')
+            if len({i['served_name'] for i in infos + retiring}) > 1:
+                raise RuntimeError(f'{self.name}: members serve different models')
+            return {**infos[0], 'urls': [u for i in infos for u in i['urls']],
+                    'retiring': [u for i in retiring for u in i['urls']],
+                    'dp': {u: n for i in infos + retiring for u, n in i['dp'].items()}}
         if '+' in self.name:   # a pool of servers of one model: the URLs of every healthy member
             infos = []
             for n in self.name.split('+'):
@@ -137,12 +169,13 @@ class Endpoint:
     def _pin(self, affinity):
         """(url, rank) for a session: its sticky target while the URL is live, else the target with the fewest live
         sessions (then the fewest requests in flight)."""
+        fresh = [u for u in self.load if u not in self.retiring] or list(self.load)   # new sessions: listed members
         if affinity is None:
-            return min(self.load, key=lambda u: (self.load[u], random.random())), None
+            return min(fresh, key=lambda u: (self.load[u], random.random())), None
         t = self.sticky.get(affinity)
         if t is None or t[0] not in self.load:
             self.release(affinity)
-            targets = [(u, r) for u in self.load for r in range(self.dp.get(u, 1))]
+            targets = [(u, r) for u in fresh for r in range(self.dp.get(u, 1))]
             t = min(targets, key=lambda t: (self.sessions.get(t, 0), self.load[t[0]], random.random()))
             self.sticky[affinity] = t
             self.sessions[t] = self.sessions.get(t, 0) + 1

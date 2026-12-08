@@ -1,4 +1,9 @@
-"""Opt-in private Pi runtime for one musl task; task binaries keep their own libc."""
+"""Opt-in private Pi runtime for musl task images; task binaries keep their own libc.
+
+Two opt-ins: the task-scoped class PiCont16kEnvClockMuslCompat (TB 2.1's unknown-payload-balancing), and
+PI_MUSL_COMPAT=1 in the Harbor process's environment (synth `[harbor] musl_compat = true`; ev2 SWE-bench Pro V2,
+whose Alpine images are 15 of the 100 eval tasks), under which PiCont16kCached routes every x86_64-musl sandbox here.
+Either way the pinned Pi bundle is unchanged and only Pi's Node runs through the checksummed private glibc loader."""
 from __future__ import annotations
 
 import json
@@ -14,10 +19,20 @@ WRAPPER = ('#!/bin/sh\nexec /opt/harbor-pi/glibc-compat/ld-linux-x86-64.so.2 '
            '/opt/harbor-pi/pi/lib/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js "$@"\n')
 
 
-async def install(agent, environment):
+ENV_OPT_IN = 'PI_MUSL_COMPAT'
+
+
+def env_opt_in() -> bool:
+    return os.environ.get(ENV_OPT_IN) == '1'
+
+
+async def install(agent, environment, any_task: bool = False):
+    """any_task: the PI_MUSL_COMPAT=1 route (PiCont16kCached.install), for any task on an x86_64-musl image."""
     from tb_agents.harness_agents import _sandbox_platform, _sha256
 
-    if environment.environment_name != TASK:
+    if any_task and not env_opt_in():
+        raise ValueError('Pi musl compatibility for any task needs ' + ENV_OPT_IN + '=1')
+    if not any_task and environment.environment_name != TASK:
         raise ValueError('Pi musl compatibility adapter is restricted to ' + TASK)
     platform = await _sandbox_platform(environment)
     if platform != 'x86_64-musl':
@@ -42,7 +57,8 @@ async def install(agent, environment):
         'rm -f /tmp/harbor-pi.tar /tmp/harbor-pi-glibc-compat.tar && mkdir -p /usr/local/bin && '
         'printf %s ' + shlex.quote(WRAPPER) + ' > /opt/harbor-pi/bin-pi && '
         'chmod 755 /opt/harbor-pi/bin-pi && ln -sf /opt/harbor-pi/bin-pi /usr/local/bin/pi'))
-    record = {'adapter': 'PiCont16kEnvClockMuslCompat', 'task': TASK, 'platform': platform,
+    record = {'adapter': ENV_OPT_IN if any_task else 'PiCont16kEnvClockMuslCompat',
+              'task': environment.environment_name if any_task else TASK, 'platform': platform,
               'archive': str(archive), 'sha256': COMPAT_SHA256, 'wrapper': WRAPPER,
               'pi_bundle_sha256': agent._continuation_sha256,
               'pinned_pi_bundle_unchanged': True, 'global_library_env_changed': False,

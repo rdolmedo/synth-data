@@ -36,7 +36,10 @@ memory is released with 25% more RAM, at most twice (tbshared.holds; MEMORY_* he
 pipeline's submit has the memory net; --cpus / --memory-gib override the spec's shape. A --tunables (or
 replica_tunables) kv_offloading_size moves the job's RAM by its CPU KV tier difference from the spec's, over every DP
 rank (derived_memory_gib). A shape over 1.5x the derived one per GPU (CPUs or RAM) is refused with exit 2 unless
---allow-shape (#451 ws4); job.json "shape_check" records both shapes. Prompt-token sources (GPU prefix
+--allow-shape (#451 ws4); job.json "shape_check" records both shapes. RAM is capped at the GPUs' share of a node
+(user rule 2026-11-28: B200 nodes have 3,022 GiB, so a job asks at most 3,022 x gpus / 8 GiB, a 4-GPU job 1,511):
+a larger request, derived or --memory-gib, is cut to the cap with a WARNING (job.json shape_check records
+ram_capped), and the memory net's releases never grow it past the cap. Prompt-token sources (GPU prefix
 cache, CPU KV tier) and generated tokens of every engine go to <home>/prompt-sources.<job>.jsonl every 5 minutes (#242).
 """
 import argparse
@@ -136,6 +139,20 @@ PROFILES = {
         'protocol': {'context_tokens': 131072, 'max_output_tokens': 131072},
         'gate': {'policy': {}},
     },
+    # SFT-student variants (SFT_STUDENT_VARIANTS, below): the profiles of their bases, qwen36-35b-a3b-eval(-text),
+    # qwen38-27b-eval-fast(-text) and nemotron35-lightning-eval; a campaign passes its own --protocol (students: 131k).
+    'sft-qwen36-35b-a3b-eval-text': {
+        'protocol': {'context_tokens': 131072, 'max_output_tokens': 131072},
+        'gate': {'policy': {'client_share': True}},
+    },
+    'sft-qwen38-27b-eval-fast-text': {
+        'protocol': {'context_tokens': 262144, 'max_output_tokens': 262144},
+        'gate': {'policy': {'client_share': True}},
+    },
+    'sft-nemotron35-lightning-eval': {
+        'protocol': {'context_tokens': 131072, 'max_output_tokens': 131072},
+        'gate': {'policy': {'kv_target_fraction_offload': 1.5, 'kv_target_min_offload': 1.0}},
+    },
     # AA evals (#33): the same recipe with a bf16 KV cache, testing the EOS-inside-reasoning defect.
     'qwen38-27b-eval-fast-bf16kv': {
         'protocol': {'context_tokens': 262144, 'max_output_tokens': 262144},
@@ -191,12 +208,32 @@ PROFILES = {
     'snowflake-eval': {
         'protocol': {'context_tokens': 131072, 'max_output_tokens': 131072},
     },
+    # Mochi 535B-A23B hyperball-LoRA SFT students (#646, synth/teachers/sft-mochi-eval.toml): the Marin fork built for
+    # sm_100, DP x EP, MoE-only online quantization; the venv is staged node-locally from its tar (synth/venv_stage.py;
+    # its 136k files import slowly from Lustre).
+    'sft-mochi-eval': {
+        # Engine cap used in the replay. AAI v0.3 Pi clients retain their own 131,072-token window.
+        'protocol': {'context_tokens': 132000, 'max_output_tokens': 131072},
+        'tunables': {'stage_venv': 1},
+    },
+    # Marin's released Mochi SFT (synth/teachers/marin-mochi-sft-eval.toml): sft-mochi-eval's recipe on the
+    # checkpoint's own chat template, Datakit parsers, thinking on; lookup only. Same protocol.
+    'marin-mochi-sft-eval': {
+        'protocol': {'context_tokens': 132000, 'max_output_tokens': 131072},
+        'tunables': {'stage_venv': 1},
+    },
 }
 # Text-only eval variants (#348): synth/teachers/<slug>-text.toml is <slug> with --language-model-only (no vision
 # tower, no image inputs) and otherwise the same recipe, so it runs under the same profile.
 TEXT_ONLY_VARIANTS = ('qwen38-27b-eval-fast', 'nemotron35-super-mm', 'qwen36-35b-a3b-eval', 'gemma4-26b-a4b-it-eval-b200',
                       'qwen35-4b-eval', 'glm53-flash-eval')
 PROFILES.update({f'{slug}-text': PROFILES[slug] for slug in TEXT_ONLY_VARIANTS})
+# SFT-student variants (sftother sft-eval, 2026-11-25) of the base-model eval specs, for mixed-v2 SFT exports served with
+# --checkpoint: student served name and labels, the training template pinned in [checkpoint_checks], and (Qwen) T 1.0 /
+# top_p 0.95 without the vendor presets. Same profile (PROFILES entry) as the base spec.
+SFT_STUDENT_VARIANTS = {'sft-qwen36-35b-a3b-eval-text': 'qwen36-35b-a3b-eval-text',
+                        'sft-qwen38-27b-eval-fast-text': 'qwen38-27b-eval-fast-text',
+                        'sft-nemotron35-lightning-eval': 'nemotron35-lightning-eval'}
 # Per-pipeline profile sets (--pipeline): a complete profile per teacher, used instead of its PROFILES entry; a
 # teacher a pipeline does not name runs its PROFILES entry. tbshared/numerics.py renders each pipeline's specs with
 # its set (numerics_record.json sections aa-serving / task-synthesis).
@@ -246,6 +283,16 @@ PIPELINE_PROFILES = {
             # measured; the #478 replay (512 GiB job, 256 GiB /dev/shm) shared them, hard peak 223 GiB, which 320 holds.
             # The tables count in the job's memory either way, so this costs nothing (2026-11-19, #559 review).
             'dev_shm_gib': 200,
+            # 20 CPUs is for ONE-SHOT task generation only. Pi trajectory synthesis (multi-turn agents; the
+            # response-budget proxy's /detokenize every turn; m5ds #578, 2026-11-21) on this shape: 4 API servers + 4
+            # engine cores CPU-bound (16/20 cores, load ~35, run-queue wait ~2 s per 10 s). 40 CPUs (the spec's
+            # cpus_per_gpu 10, the aa-serving shape; --cpus 40 --allow-shape, the fill then asks 640 GiB: 136 units/h
+            # vs 116) removes the host contention (~16/40 cores at ~800 sessions) but NOT the failures: the 4
+            # single-threaded API servers saturate on Pi chat requests (the V4.1 template rendered per request over
+            # 50-100k-token histories), /detokenize still timed out and ~40-60% of Pi attempts were infra at ~800
+            # sessions. Fixes: the proxy decodes locally under teacher_headroom (#584); more API servers
+            # (--tunables '{"extra_args": ["--api-server-count", "12"]}': +52% gen tok/s/GPU vs a 4-API-server
+            # server at the same Pi load, 11-22; m5/ds/prod.py serve --role pi passes it).
             'cpus': 20,
             # no seed_from (2026-11-19): 8162cffd... was a vllm032 engine-cache snapshot; main publishes its own
         },
@@ -784,6 +831,19 @@ def placeholder_plan(teacher, slug, gpus, pipeline=DEFAULT_PIPELINE, tunables_js
     return engine_plan(slug, teacher, list(range(gpus)), pipeline=pipeline, tunables_json=tunables_json, ports=ports)
 
 
+def render_engines(teacher, slug, gpus, pipeline=DEFAULT_PIPELINE, tunables_json=''):
+    """Every engine's vLLM command on the placeholder plan, so the launcher's own checks (synth/vllm_launch: one
+    speculative proposer, a spec's pinned speculative_methods) refuse a bad --tunables at submit instead of after the
+    queue wait."""
+    plan = placeholder_plan(teacher, slug, gpus, pipeline, tunables_json)
+    # the staged paths ({stage_<name>}) exist only in the job: their sources stand in
+    staged = {f"stage_{x['name']}": x['source'] for x in teacher['serving'].get('stage_extra', [])}
+    for i, base in enumerate(plan['bases']):
+        tun = {**plan['tunables'], **(plan['per_replica'][i] if i < len(plan['per_replica']) else {})}
+        replica_command(teacher, plan['protocol'], port=base, model_dir=teacher['checkpoint'], tunables=tun,
+                        rank_ports={**plan['extras'][i], **staged})
+
+
 def staged_venv_gib(teacher, slug, gpus, pipeline=DEFAULT_PIPELINE, tunables_json=''):
     """Node-local disk the job's staged venvs take (their tars' sizes; tunable stage_venv), 0 without it."""
     return sum(venv_stage.tar_gib(v) for v in venvs_to_stage(placeholder_plan(teacher, slug, gpus, pipeline,
@@ -817,6 +877,41 @@ def derived_memory_gib(teacher, slug, gpus, pipeline=DEFAULT_PIPELINE, tunables_
 
 
 SHAPE_LIMIT = 1.5   # the same rule as pi_eval's worker shapes (#451 workstream 4)
+# RAM per node by CUDA capability (user rule 2026-11-28): every B200 node (i301-i308, i401-i407) has 3,022 GiB, and a
+# job asks at most its GPUs' share of it. Other GPU classes are not capped here.
+NODE_RAM_GIB = {'10.0': 3022}
+
+
+def ram_cap_gib(gpus, cuda_cap):
+    """The most RAM a job of `gpus` GPUs of `cuda_cap` may request: node RAM x gpus / 8; None when uncapped."""
+    try:
+        cap = f'{float(cuda_cap):.1f}'   # '10' and '10.0' are the same class (condor compares numbers)
+    except (TypeError, ValueError):
+        return None
+    node = NODE_RAM_GIB.get(cap)
+    return node * gpus / 8 if node and gpus else None
+
+
+_REQ_MEM = re.compile(r'^([ \t]*request_memory[ \t]*=[ \t]*)(\d+)(?:([ \t]*\+[ \t]*)(\d+)([ \t]*\*[ \t]*\S.*?))?[ \t]*$',
+                      re.M)
+
+
+def cap_request_memory(sub_text, cap_gib):
+    """The submit text with request_memory (MB: a literal, or the memory net BASE + STEP * <memory holds>) kept within
+    cap_gib: the base at most the cap, the step at most what MEMORY_RELEASES releases can add without passing it (a base
+    at the cap gets step 0: a release restarts the job at the same size; a manual release past MEMORY_RELEASES is not
+    covered)."""
+    if not cap_gib:
+        return sub_text
+    cap = int(cap_gib * 1024)
+
+    def fix(m):
+        base = min(int(m.group(2)), cap)
+        if m.group(4) is None:
+            return f'{m.group(1)}{base}'
+        step = min(int(m.group(4)), max(0, (cap - base) // holds.MEMORY_RELEASES))
+        return f'{m.group(1)}{base}{m.group(3)}{step}{m.group(5)}'
+    return _REQ_MEM.sub(fix, sub_text)
 
 
 def spec_per_gpu(teacher, slug, pipeline=DEFAULT_PIPELINE):
@@ -877,11 +972,21 @@ def submit(a):
         derived_gib, tier = derived_memory_gib(teacher, a.teacher, gpus, pipeline, a.tunables)
         extra_cpus = extra_engine_cpus(teacher, a.teacher, gpus, pipeline, a.tunables)
         venv_gib = staged_venv_gib(teacher, a.teacher, gpus, pipeline, a.tunables)
+        if teacher['serving'].get('speculative_methods') is not None:   # pinned proposers: refused before the queue
+            render_engines(teacher, a.teacher, gpus, pipeline, a.tunables)
     except (ValueError, KeyError, TypeError, IndexError, ZeroDivisionError) as e:
         raise SystemExit(f'{a.name}: cannot plan {a.teacher} on {gpus} GPU(s) with --tunables '
                          f"{a.tunables or '{}'}: {type(e).__name__}: {e}")
     derived_cpus = cpus(teacher, a.teacher, gpus, pipeline) + extra_cpus
     gib = a.memory_gib or derived_gib
+    cap_gib = ram_cap_gib(gpus, a.cuda_cap or res.get('cuda_capability', '10.0'))
+    ram_capped = bool(cap_gib and gib > cap_gib)
+    if ram_capped:
+        what = '--memory-gib' if a.memory_gib else (f"the derived RAM need ({a.teacher}, CPU KV tier {tier['job']:g} GiB; "
+                                                    'use a smaller kv_offloading_size or more GPUs)')
+        print(f"{a.name}: WARNING {what} {gib:g} GiB is over the node-share cap {cap_gib:g} GiB for {gpus} GPU(s) "
+              f"(node RAM x {gpus}/8); requesting {cap_gib:g} GiB", file=sys.stderr)
+        gib = cap_gib
     request_cpus = a.cpus or derived_cpus
     # the requested shape per GPU (before the fill, which only fills to the binding resource) against the derived one:
     # over SHAPE_LIMIT x either one refuses the submit (exit 2) before anything is written, unless --allow-shape;
@@ -891,7 +996,7 @@ def submit(a):
              'derived': {'cpus': derived_cpus, 'memory_gib': derived_gib}, 'kv_tier_gib': tier,
              **({'extra_engine_cpus': extra_cpus} if extra_cpus else {}),
              **shape_check(teacher, a.teacher, gpus, request_cpus, gib, pipeline, tier, extra_cpus),
-             'allowed': getattr(a, 'allow_shape', False) is True}
+             'allowed': getattr(a, 'allow_shape', False) is True, 'ram_cap_gib': cap_gib, 'ram_capped': ram_capped}
     if not check['ok'] and not check['allowed']:
         over = [k for k, r in check['ratio'].items() if r is not None and r > SHAPE_LIMIT]
         rq, sp = check['requested_per_gpu'], check['expected_per_gpu']
@@ -954,6 +1059,7 @@ queue
         body = condor_cost.fill_plan(body, n, None, exclude, fill=True, where=str(sub), record=not a.dry_run,
                                      pipeline=pipeline)[0]   # the record names --pipeline, not this package
         sub.write_text(body + f'queue {n}\n')
+    sub.write_text(cap_request_memory(sub.read_text(), cap_gib))   # after the fill, so nothing passes the cap
     shape = condor_cost.parse_shape(sub.read_text())[:2]
     if a.dry_run:   # the submit file is written; condor_submit -dry-run checks it without queueing anything
         r = subprocess.run(['condor_submit_bid', str(a.bid), '-dry-run', '-', str(sub)], capture_output=True, text=True)

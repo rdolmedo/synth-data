@@ -264,12 +264,12 @@ async def run(specs_path, out_path, concurrency=None, server='m5-ds', limit=None
     out_path = Path(out_path)
     done = set()
     if out_path.exists():
-        for line in out_path.read_text().splitlines():
+        for line in out_path.read_text().split('\n'):
             try:
                 done.add(json.loads(line)['id'])
             except (ValueError, KeyError):
                 pass
-    specs = [json.loads(l) for l in Path(specs_path).read_text().splitlines() if l.strip()]
+    specs = [json.loads(l) for l in Path(specs_path).read_text().split('\n') if l.strip()]
     specs = [s for s in specs if s['id'] not in done and not s.get('seed_missing')][:limit]   # knowledge needs a seed
     print(f'{len(specs)} specs to generate ({len(done)} done)', flush=True)
     srv = Server(server)

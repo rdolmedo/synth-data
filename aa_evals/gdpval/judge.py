@@ -21,6 +21,7 @@ from pathlib import Path
 
 import httpx
 
+from aa_evals.common import runpack   # renders of packed runs (#706) read from their zip
 from aa_evals.gdpval.render_cache import RenderIntegrityError
 from aa_evals.gdpval.endpoint import GATE_WAIT_S, gate_retry_after, resolve
 
@@ -77,8 +78,8 @@ def side_content(title: str, render_dir: Path | None, chars: int, n_images: int,
     """OpenAI content parts for one side (references or a submission)."""
     parts = [{'type': 'text', 'text': f'\n\n========== {title} ==========\n'}]
     man = None
-    if render_dir is not None and (render_dir / 'manifest.json').exists():
-        man = json.loads((render_dir / 'manifest.json').read_text())
+    if render_dir is not None and runpack.exists(render_dir / 'manifest.json'):   # a packed run (#706): from its zip
+        man = json.loads(runpack.read_bytes(render_dir / 'manifest.json'))
         if man.get('render_integrity_error'):
             raise RenderIntegrityError(render_dir / 'manifest.json', man['render_integrity_error'])
     files = [f for f in (man or {}).get('files', []) if f.get('kind') != 'zip']
@@ -107,7 +108,7 @@ def side_content(title: str, render_dir: Path | None, chars: int, n_images: int,
         parts.append({'type': 'text', 'text': body})
         for im in shown:
             image_path = render_dir / 'img' / im
-            raw = image_path.read_bytes()
+            raw = runpack.read_bytes(image_path)
             if not raw:
                 raise RenderIntegrityError(image_path, 'selected legacy PNG is empty')
             data = base64.b64encode(raw).decode()

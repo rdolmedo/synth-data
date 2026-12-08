@@ -188,6 +188,27 @@ PROXY_KEYS = ("http_proxy", "https_proxy", "no_proxy", "HTTP_PROXY", "HTTPS_PROX
 SUDOERS_PROXY = f'Defaults env_keep += "{" ".join(PROXY_KEYS)} MAVEN_OPTS GRADLE_OPTS"\n'
 
 
+def swap_env(env: dict[str, str], old: dict[str, str], new: dict[str, str], own: dict[str, str]) -> None:
+    """In place: the variables of `old` that `new` lacks get their `own` value back or are dropped; `new` is set."""
+    for k in old:
+        if k not in new:
+            if k in own:
+                env[k] = own[k]
+            else:
+                env.pop(k, None)
+    env.update(new)
+
+
+def strip_proxy_lines(envf: Path) -> None:
+    """Drop the proxy variables (PROXY_KEYS) from an /etc/environment file, if it has any."""
+    if not envf.is_file():
+        return
+    old = envf.read_text(errors="replace").splitlines()
+    lines = [ln for ln in old if ln.split("=", 1)[0].strip() not in PROXY_KEYS]
+    if len(lines) != len(old):
+        envf.write_text("".join(f"{ln}\n" for ln in lines))
+
+
 @dataclass
 class RuntimeConfig:
     """Host-side paths/binaries needed by the runtime."""
@@ -718,7 +739,15 @@ class Sandbox:
         if self.init_pid:
             await asyncio.get_running_loop().run_in_executor(None, self._seed_runtime_files)
 
-    def _seed_runtime_files(self) -> None:
+    async def replace_env(self, old: dict[str, str], new: dict[str, str], own: dict[str, str]) -> None:
+        """Swap a set of variables (`old`, e.g. a service's proxy variables) for another (`new`) in later exec()s.
+        A variable of `old` that `new` lacks gets its `own` value back (the image's or service's), else is dropped;
+        /etc/environment follows (PAM sessions)."""
+        swap_env(self.base_env, old, new, own)
+        if self.init_pid:
+            await asyncio.get_running_loop().run_in_executor(None, self._seed_runtime_files, True)
+
+    def _seed_runtime_files(self, strip_proxy: bool = False) -> None:
         """Runtime files every sandbox gets on top of its image (written through the
         overlay before anything but the static nsinit runs in it)."""
         from .builder import resolve_in_root  # noqa: PLC0415  (builder imports this module)
@@ -751,6 +780,11 @@ class Sandbox:
             self._replay_owners(root)
         px = {k: self.base_env[k] for k in PROXY_KEYS if self.base_env.get(k)}
         if not px:
+            if strip_proxy:   # replace_env dropped them: PAM sessions must not get them back
+                try:
+                    strip_proxy_lines(resolve_in_root(root, "/etc/environment"))
+                except OSError:
+                    pass
             return
         try:
             etc = resolve_in_root(root, "/etc")

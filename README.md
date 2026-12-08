@@ -1,36 +1,68 @@
 # synth-data
 
-Code that generates the synthetic training data behind our AAI-open results: task synthesis for terminal tasks,
-per-benchmark problem generators, teacher trace generation with the Pi harness, and decontamination against the
-evaluation benchmarks. The data itself is published on Hugging Face; the evaluation harness is in the companion
-repository `aai-open`.
+Code that generates synthetic training data for agentic and reasoning benchmarks: task synthesis, per-benchmark problem
+generators, teacher trace generation (mostly with the Pi harness), and decontamination against the evaluation
+benchmarks. The data is published on Hugging Face; the AAI-open evaluation harness is in the companion repository
+[`aai-open`](https://github.com/rdolmedo/aai-open).
+
+Generated from private trunk commit `dd18b352aab0` (see `CORE_VERSION`).
 
 ## Data
 
-| Dataset | What |
+| Dataset | Teacher | What |
+|---|---|---|
+| [`ricdomolm/aai-open-sft-v0`](https://huggingface.co/datasets/ricdomolm/aai-open-sft-v0) | Nemotron 3.5 Super | eight benchmarks, one split each; assembled by `m5/ladder_sft/` |
+| [`ricdomolm/deepseek-synthetic`](https://huggingface.co/datasets/ricdomolm/deepseek-synthetic) | DeepSeek V4.1 Flash | 14 benchmarks: seven of the above re-traced by `m5/ds/`, plus the December pipelines below |
+
+## Pipelines
+
+December 2026. Each README covers the design, how to run the stages, and lessons.
+
+| Target | Path | Tasks | Kept apart from the test set by |
+|---|---|---|---|
+| DeepSWE | [`task_synthesis/deepswe/`](task_synthesis/deepswe/README.md) | original multi-file features in popular permissive repositories, written by an agent that explores the code | repository exclusion |
+| SWE-bench Pro | [`task_synthesis/swebenchpro/`](task_synthesis/swebenchpro/README.md) | real merged pull requests, written up as issues on the parent commit | repository exclusion, incl. lineage |
+| SWE-bench Science | [`task_synthesis/swesci/`](task_synthesis/swesci/README.md) | real bug fixes of scientific Python libraries, on historical snapshots, described by symptom | repository exclusion, incl. lineage |
+| PaperBench (Code-Dev) | [`task_synthesis/paperbench/`](task_synthesis/paperbench/README.md) | highly cited ML papers with a generated addendum | only papers from before ICML 2024 |
+| IMO-AnswerBench, IMO-ProofBench | [`m5/imobench/`](m5/imobench/README.md) | olympiad problems from NuminaMath-1.5 | retrieval + LLM judge, on problems and traces |
+| HealthBench | [`m5/healthbench/`](m5/healthbench/README.md) | multi-turn health conversations with a simulated user | no item-level check; the sampler is fitted to labels of the test conversations, whose text no generator sees |
+
+The four `task_synthesis/` pipelines above trace tasks with `synth/` under two protocols: one 131k-token context with a
+finish notice, and up to two context compactions with a notice at the last one (`[protocol.compaction]`: `max = 2`,
+`reserve_tokens = 16384`, `keep_recent_tokens = 20000`, `summary_max_tokens = 16384`). None of their tasks has a
+verifier: the reward is always 0.
+
+November 2026 (AAI-open).
+
+| Target | Path |
 |---|---|
-| [`ricdomolm/aai-open-sft-v0`](https://huggingface.co/datasets/ricdomolm/aai-open-sft-v0) | the decontaminated SFT mixture (`m5l2-full`), one split per target benchmark, training records in message form; built by `m5/ladder_sft/` (frozen renderer pinned by tag `aai-open-sft-v0-build`) |
+| Terminal-Bench | `task_synthesis/` (asset sampling, task generation, verification, decontamination), `seeds/`, `lists/` |
+| GDPval, GDP.pdf, Omniscience, CritPt, HLE, SciCode, TB-Science-lite | `m5/<benchmark>/` (taxonomy, problem generation, traces, decontamination) |
+| DeepSeek V4.1 Flash traces on those tasks | [`m5/ds/`](m5/ds/README.md); `m5/ds/sftsynth/` adds new HLE, CritPt and SciCode tasks |
+| SFT mixture | `m5/ladder_sft/`, `sft_qwen35/data.py` (records -> render -> assemble) |
 
-Status: dry-run export, under review. Generated from private trunk commit `6ac53bcf97aa` (see `CORE_VERSION`).
+**AutomationBench was removed on 2026-12-08** because it may count as benchmark contamination: its task sampler was
+fitted to labels of the scored test tasks. The generator and its runner are gone, and it is no longer a source of the
+mixtures. Some shared modules still list the benchmark's name (worker shapes, log layouts). Earlier commits contain the
+code; please don't use it to make training data.
 
-## What is here
+## Shared code
 
 | Path | What |
 |---|---|
-| `task_synthesis/` | terminal-task synthesis pipeline (asset sampling, task generation, verification, decontamination checks) |
-| `synth/` | synthesis controller, workers, package cache and the serving launcher modules; `synth/teachers/` holds the teacher serving specs |
-| `m5/` | per-benchmark generators (AutomationBench, GDPval, GDP.pdf, Omniscience, CritPt, HLE, SciCode, TB-Science-lite): taxonomies, problem generation, trace generation |
+| `synth/` | trace campaigns: controller, workers, package cache, serving launcher; `synth/teachers/` has the teacher serving specs |
 | `decontam/` | decontamination of generated tasks against benchmark items (retrieval + judge) |
-| `seeds/`, `lists/` | Terminal-Bench seed task pointers and exclusion lists |
-| `m5/ladder_sft/`, `sft_qwen35/data.py` | the pipeline that formatted and assembled the released SFT mixture (records -> render -> assemble) and its chat-template renderer |
-| `aa_evals/`, `harbor_ns/`, `tb_agents/`, `inference/`, `tbshared/`, `tbsched/` | the shared core and the eval runners the generators use to produce traces (identical bytes to `aai-open` at the same `CORE_VERSION`) |
+| `aa_evals/`, `harbor_ns/`, `tb_agents/`, `inference/`, `tbshared/`, `tbsched/` | sandbox, agent harness and the runners the generators use to produce traces (`aai-open` has the same files at its own `CORE_VERSION`) |
 
 ## Running
 
 Generators talk to a teacher through an OpenAI-compatible endpoint (`url:<base_url>@<served_name>`, or a served
 model registry). The campaign runners submit to HTCondor with Apptainer images, as on the cluster where the data was
-produced; that path is kept for reproducibility and documented as internal. Internal default paths were rewritten
-at export to neutral ones (`/data/aai`, `/opt/aai`). A pluggable local executor and a quickstart are planned.
+produced. Internal default paths were rewritten at export to neutral ones (`/data/aai`, `/opt/aai`).
+
+Not included: campaign configs and run records, the style guides and label files derived from test sets, and the
+benchmarks themselves. Several pipelines need these as inputs, so treat them as a reference implementation rather than
+a turnkey package.
 
 ## License
 

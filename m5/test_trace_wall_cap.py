@@ -7,7 +7,7 @@ import pytest
 HERE = Path(__file__).resolve().parent
 
 
-@pytest.mark.parametrize('launcher', ['automationbench/traces.py', 'gdpval/traces.py', 'critpt/traces.py',
+@pytest.mark.parametrize('launcher', ['gdpval/traces.py', 'critpt/traces.py',
                                       'tbsci_lite/traces.py'])
 def test_launcher_passes_the_eval_wall_cap(launcher):
     text = (HERE / launcher).read_text()

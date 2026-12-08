@@ -1,6 +1,7 @@
 """synth.archive: finished campaigns pack losslessly into JSONL shards + zips that training and the bank read."""
 import gzip
 import json
+import shutil
 from pathlib import Path
 import tempfile
 import unittest
@@ -73,6 +74,32 @@ class Archive(unittest.TestCase):
                 names |= set(zipfile.ZipFile(z).namelist())
             self.assertIn('c1-t0-a0/harbor/empty/', names, 'empty directories are kept')
             self.assertEqual(archive.verify(root), (3, 5))
+
+    def test_pack_reads_an_eval_manifest(self):
+        """An eval manifest has one record per (task, attempt) slot, its tries in `generations` (no record id): each
+        try's record is its trajectory_export (KeyError('id') before 12-04: eval packing failed on every campaign)."""
+        with tempfile.TemporaryDirectory() as d:
+            root = campaign(d, n=3)
+            shutil.move(str(root / 'train'), str(root / 'eval'))
+            train = json.loads((root / 'eval' / 'manifest.json').read_text())['records']
+            for r in train:   # export paths moved with the directory
+                r['path'] = r['path'].replace('/train/', '/eval/')
+            slots = [{'task': r['task'], 'attempt': 0, 'resolved': True, 'canonical_id': r['id'], 'reward': 1.0,
+                      'generations': [{'id': r['id'], 'task': r['task'], 'attempt': 0, 'retry': 0, 'reward': 1.0,
+                                       'trajectory_export': r}]} for r in train]
+            slots.append({'task': 't9', 'attempt': 0, 'resolved': False, 'canonical_id': None, 'reward': None,
+                          'generations': []})   # never ran
+            (root / 'eval' / 'manifest.json').write_text(json.dumps({'kind': 'eval', 'records': slots}))
+            self.assertEqual(archive.manifest_records(root, 'eval'), {r['id']: r for r in train})
+            before = {x['id']: x for x in archive.iter_attempts(root, 'eval')}
+            index = archive.pack(root, 'eval', shard_size=2, workers=1, delete=True, log=lambda m: None)
+            self.assertEqual(len(index['attempts']), 3)
+            self.assertEqual(list((root / 'eval' / 'raw').iterdir()), [])
+            after = {x['id']: x for x in archive.iter_attempts(root, 'eval')}
+            self.assertEqual(after, before)
+            self.assertEqual((after['c1-t0-a0']['record']['id'], json.loads(after['c1-t0-a0']['export'])),
+                             ('c1-t0-a0', {'tokens': 100}))
+            self.assertEqual(archive.verify(root, 'eval'), (2, 3))
 
     def test_bank_deposit_reads_a_packed_campaign(self):
         with tempfile.TemporaryDirectory() as d:

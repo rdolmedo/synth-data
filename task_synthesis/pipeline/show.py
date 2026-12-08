@@ -7,6 +7,8 @@ import random
 import tempfile
 from pathlib import Path
 
+from tbshared import runpack   # a finished round may be packed whole (#706)
+
 from .round import ROUNDS
 
 
@@ -73,6 +75,7 @@ def main():
     ap.add_argument('--status')
     a = ap.parse_args()
     rd = ROUNDS / a.round
+    runpack.refuse_packed(rd, 'task_synthesis.pipeline.show (it reads work/ and tasks/)')
     ids = a.ids
     if a.sample:
         from .roundpack import RoundFiles

@@ -255,12 +255,48 @@ def _compat_archive():
     return None
 
 
+def write_phase(phase):
+    """The attempt's phase marker ($PI_PHASE_FILE, set by eval_q35 / pi_eval workers): 'agent' while the agent loop
+    runs, 'verifier' once it has ended (done, error, timeout, env clock or tail cut; the verifier and teardown follow,
+    with no model calls). The worker writes 'setup' before Harbor starts. Readers: whether an attempt still needs the
+    model server (a release blocker). Best effort: a marker failure never fails the attempt. Harbor multi-step tasks
+    (one run() per step) would show 'verifier' between steps; the eval_q35 / pi_eval task sets have none."""
+    path = os.environ.get('PI_PHASE_FILE')
+    if not path:
+        return
+    tmp = None
+    try:
+        p = Path(path)
+        tmp = p.with_name(f'.{p.name}.{os.getpid()}.tmp')
+        tmp.write_text(json.dumps({'phase': phase, 'at': time.time()}))
+        os.replace(tmp, p)
+    except Exception:   # noqa: BLE001 -- never replaces the agent's own exception (it runs in run()'s finally)
+        try:
+            if tmp is not None:
+                tmp.unlink(missing_ok=True)
+        except Exception:   # noqa: BLE001
+            pass
+
+
 class PiCached(Pi):
     # PI_INSTRUCTION_ARGV=1: the instruction as Pi's last argument (eval_q35's and synth's launch; AA evals since M3.5
     # pipe it through stdin, #203)
     INSTRUCTION_FILE = (_REMOTE_PI_CONFIG_DIR / "instruction.md").as_posix()
 
     async def run(self, instruction, environment, context):
+        write_phase('agent')
+        # PI_PATCH_SNAPSHOT_AT_SEC: patch snapshots at official time limits shorter than this run's (ev2 D1;
+        # tb_agents/patch_snapshot.py). Off unless set.
+        from tb_agents.patch_snapshot import start_from_env
+        snapshots = start_from_env(environment, getattr(self, 'logs_dir', None))
+        try:
+            return await self._run_agent(instruction, environment, context)
+        finally:   # also on cancellation (the env clock / tail cut stop the agent by cancelling this run)
+            if snapshots is not None:
+                await snapshots.finish()
+            write_phase('verifier')
+
+    async def _run_agent(self, instruction, environment, context):
         if os.environ.get('PI_AGENT_INTERNET') != '0':
             return await super().run(instruction, environment, context)
         backend = self.model_connection.configured_base_url
@@ -374,7 +410,13 @@ class PiCached(Pi):
         await super()._write_custom_models_json(environment, models_json)
         settings = {"httpIdleTimeoutMs": int(os.environ.get("PI_HTTP_IDLE_TIMEOUT_MS") or 1800000)}
         settings.update(json.loads(os.environ.get('PI_SETTINGS_JSON') or '{}'))
-        if isinstance(self, PiCont16kCached) and os.environ.get('PI_CONTEXT_POLICY', 'submit') != 'compact':
+        policy = os.environ.get('PI_CONTEXT_POLICY', 'submit')
+        if isinstance(self, PiCont16kCached) and policy == 'compact_capped':
+            # #708: Pi's own auto-compaction, explicitly on at the frozen reserve and kept tail (the context guard
+            # caps how many compactions happen)
+            from tb_agents.pi_context_limit import capped_settings, compaction_settings
+            settings.update(capped_settings(compaction_settings(), settings['httpIdleTimeoutMs']))
+        elif isinstance(self, PiCont16kCached) and policy != 'compact':
             from tb_agents.pi_context_limit import settings as context_settings
             settings.update(context_settings(settings['httpIdleTimeoutMs']))
         await self._upload_config_text(
@@ -446,6 +488,14 @@ class PiCont16kCached(PiCached):
         return await super().exec_as_agent(environment, command, env=env, cwd=cwd, timeout_sec=timeout_sec)
 
     async def install(self, environment: BaseEnvironment) -> None:
+        from tb_agents import pi_musl_compat
+        if pi_musl_compat.env_opt_in() and await _sandbox_platform(environment) == 'x86_64-musl':
+            # PI_MUSL_COMPAT=1 (synth [harbor] musl_compat): Alpine task images run the same pinned bundle through
+            # the checksummed private glibc loader (tb_agents/pi_musl_compat.py); glibc images are unaffected.
+            await pi_musl_compat.install(self, environment, any_task=True)
+            if (install_extensions := getattr(environment, 'install_pi_extensions', None)) is not None:
+                await install_extensions(self)
+            return
         try:
             await super().install(environment)
         except NonZeroAgentExitCodeError as exc:
@@ -592,6 +642,7 @@ class PiCont16kEnvClock(PiCont16kCached):
             if not task.done():
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
+            write_phase('verifier')   # the agent loop has ended (PiCached.run writes it too; this one never misses)
             try:
                 await poll()
             except Exception:  # noqa: BLE001

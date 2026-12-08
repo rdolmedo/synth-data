@@ -29,7 +29,13 @@ def resolve(spec: str) -> dict:
         d = serving.record(name, SERVING_ROOT)
         return {'spec': spec, 'kind': 'serving', 'name': name, 'registry': str(path), 'served': d['served_name'],
                 'urls': [_v1(u) for u in d['urls']], 'updated_at': d.get('updated_at'),
-                'request': d.get('request') or {}, 'job_id': d.get('job_id'), 'gate': bool(d.get('gate'))}
+                'request': d.get('request') or {}, 'job_id': d.get('job_id'), 'gate': bool(d.get('gate')),
+                # aggregate registries (m5/ds/aggregate.py, pi_eval --replica-choice least_loaded)
+                # keys normalized like 'urls' (the worker compares them with those)
+                'load': {_v1(u): v for u, v in (d.get('load') or {}).items()},
+                'open': None if d.get('open') is None else [_v1(u) for u in d['open']],
+                'url_info': {_v1(u): v for u, v in (d.get('url_info') or {}).items()},
+                'aggregate': bool(d.get('aggregate'))}
     if spec.startswith('url:'):
         base, _, served = spec[4:].rpartition('@')
         if not base or not served:

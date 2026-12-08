@@ -14,6 +14,7 @@ also changes it. Bookkeeping only: nothing here changes the command, the environ
 """
 import hashlib
 import json
+import re
 from pathlib import Path
 
 # Job-specific or numerics-free variables the launcher sets (GPU assignment, OpenMP threads, proxy bypass).
@@ -123,6 +124,21 @@ def vllm_build(venv):
     return dists[0][len('vllm-'):-len('.dist-info')] if dists else None
 
 
+def container_identity(runtime):
+    """The staged SIF and source image pinned by a container-backed teacher."""
+    container = runtime.get('container')
+    if not container:
+        return None
+    image = Path(container['image'])
+    source = container['source']
+    receipt = image.with_name(image.name + '.sha256')
+    fields = receipt.read_text().split() if receipt.is_file() else []
+    if (not image.is_file() or not re.fullmatch(r'.+@sha256:[0-9a-f]{64}', source)
+            or len(fields) != 2 or not re.fullmatch(r'[0-9a-f]{64}', fields[0]) or fields[1] != image.name):
+        raise ValueError(f'Invalid staged image identity: {image} ({source})')
+    return {'path': str(image), 'source': source, 'sif_sha256': fields[0]}
+
+
 def replica_numerics(teacher, argv, env, *, model_dir, scratch_roots=(), protocol=None, venv=None, gpu=None,
                      base_env=None, overrides=None, declared_version=None):
     """The record (and its `sha256`) of one engine: see the module docstring. `scratch_roots` are the job's node-local
@@ -132,6 +148,7 @@ def replica_numerics(teacher, argv, env, *, model_dir, scratch_roots=(), protoco
     tunable venv declares with it (tunables vllm_version), else the spec's runtime.vllm_version."""
     runtime = teacher.get('runtime', {})
     venv = venv or runtime.get('venv')
+    container = container_identity(runtime)
     roots = [(model_dir, '{model_dir}')] + [(r, '{scratch}') for r in sorted({str(r) for r in scratch_roots if r},
                                                                            key=len, reverse=True)]
     base = base_env or {}
@@ -144,6 +161,9 @@ def replica_numerics(teacher, argv, env, *, model_dir, scratch_roots=(), protoco
         if path.is_file():
             files[name] = file_sha256(path)
     template = template_identity(argv, model_dir, teacher.get('checkpoint'))
+    if teacher.get('counting', {}).get('serializer') == 'qwen4':
+        encoder = Path(model_dir) / 'encoding_qwen4.py'
+        template = {'source': 'native', 'path': str(encoder), 'sha256': file_sha256(encoder)}
     template['path'] = abstract(template['path'], roots) if template['path'] else None
     numerics = {
         'argv': [abstract(a, roots) for a in portless(argv)],
@@ -152,7 +172,8 @@ def replica_numerics(teacher, argv, env, *, model_dir, scratch_roots=(), protoco
                     'checkpoint': teacher.get('checkpoint'), 'declared_quantization': teacher.get('quantization'),
                     'quantization': weight_quantization(argv, model_dir), 'files_sha256': files},
         'template': template,
-        'vllm': {'venv': venv, 'version': vllm_build(venv) if venv else None,
+        'vllm': {'container': container, 'declared_version': runtime.get('vllm_version')} if container else
+                {'venv': venv, 'version': vllm_build(venv) if venv else None,
                  'declared_version': declared_version or runtime.get('vllm_version')},
         'gpu': gpu,
         # only the protocol fields the engine command uses (vllm_launch: max_model_len, max_output_tokens): the
@@ -160,6 +181,8 @@ def replica_numerics(teacher, argv, env, *, model_dir, scratch_roots=(), protoco
         'protocol': {k: protocol.get(k) for k in ('context_tokens', 'max_output_tokens')},
         'request': teacher.get('request', {}),
     }
+    if env.get('MOCHI_KV_SCALES'):
+        numerics['kv_scales_sha256'] = file_sha256(env['MOCHI_KV_SCALES'])
     return {**numerics, 'served_name': teacher.get('served_name'), 'teacher': teacher.get('slug'),
             **({'overrides': overrides} if overrides is not None else {}), 'sha256': digest(numerics)}
 

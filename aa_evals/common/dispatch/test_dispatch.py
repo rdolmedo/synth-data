@@ -638,6 +638,33 @@ def test_drain_keeps_capacity_of_other_snapshot(tmp_path):
     assert s['paused'] and s['capacity'] == 0
 
 
+def test_drain_snapshot_name_under_an_aa_evals_root(tmp_path):
+    """m5dse-d512 (#578): runs_fallback code snapshots live under /fast/<user>/aa_evals/runs_fallback/code/<snap>, so the
+    worker_job.sh path holds /aa_evals/ twice; the snapshot is the directory before the LAST one (the first split read
+    every snapshot as '<user>', and a drained worker kept counting as capacity)."""
+    d = tmp_path / 'disp'
+    dsp.main(['init', str(d), '--budget', '40', '--durations', str(table(tmp_path)), '--expect-lanes', '1'])
+    rec, order = pilane.plan(d, 'critpt_pi.r', 'critpt', ['short', 'mid', 'long'], 10)
+    run = fake_pi_run(tmp_path, order, slots=24)
+    (run / 'workers' / 'w1.json').unlink()
+    jobs = []
+    for cluster, snap, slots in (('100', '5d8b76cb3f01', 24), ('200', 'pack-5d8b76cb3f01', 56)):
+        sub = run / 'jobs' / f'worker-{cluster}.sub'
+        sub.parent.mkdir(exist_ok=True)
+        code = f'/fast/someone/aa_evals/runs_fallback/code/{snap}'
+        sub.write_text(f'universe = vanilla\narguments = {code}/aa_evals/common/pi_eval/worker_job.sh {run} {slots}\n')
+        jobs.append({'cluster': cluster, 'n': 1, 'submit_file': str(sub)})
+        (run / 'workers' / f'{cluster}.0-h-1.json').write_text(json.dumps({'heartbeat': q35_now()}))
+    (run / 'jobs.json').write_text(json.dumps(jobs))
+    pilane.register(rec, run)
+    lane = dsp.PiLane(json.loads((d / 'lanes' / 'critpt_pi.r' / 'registration.json').read_text()))
+    assert lane.worker_jobs() == {'100': ('5d8b76cb3f01', 24), '200': ('pack-5d8b76cb3f01', 56)}
+    assert lane.snapshot(time.time())['capacity'] == 24 + 56
+    (run / 'STOP_WORKERS').write_text('drain 5d8b76cb3f01\n')
+    s = lane.snapshot(time.time())
+    assert not s['paused'] and s['capacity'] == 56 and s['draining_workers'] == 1
+
+
 def test_tick_gate_backoff_and_reservation(tmp_path, monkeypatch):
     """Live tick: gate status read from the registry; while it holds, no credit; once clear, the gate-paused Pi lane
     takes its longest-first share (held for its workers) before the single-turn lane."""
@@ -811,3 +838,103 @@ def test_pending_retries_follow_the_claim_order(tmp_path):
         (run / 'queue' / 'retry' / f'{k}.json').write_text('{}')
     s = dsp.PiLane({'name': 'p', 'suite': 'tb21', 'run': str(run)}).snapshot(time.time())
     assert [k for k, _, _ in s['pending']] == ['zeta__a0__r1', 'alpha__a0__r1', 'mid__a0__r2', 'mid__a1__r1']
+
+
+def test_front_suites_start_before_longer_suites(tmp_path):
+    """#578: a front suite's pending attempts rank ahead of every other suite's (HLE for Snowflake SFTs: its table
+    predictions are short, its answers run to the response budget, so longest-first left it for the tail)."""
+    suites = {'scicode': {str(i): {'a': 5000} for i in range(8)}, 'hle': {str(i): {'a': 100 + i} for i in range(8)}}
+    for front, want in (([], 'scicode'), (['hle'], 'hle')):
+        d = tmp_path / f'disp{len(front)}'
+        dsp.main(['init', str(d), '--budget', '4', '--durations', str(table(tmp_path, suites)), '--expect-lanes', '2',
+                  *[x for s in front for x in ('--front-suite', s)]])
+        D = dsp.Dispatcher(d)
+        A = Lane.open(d, 'scicode', tmp_path / f'a{len(front)}', start_poller=False)
+        A.expect([(f'a{i}', str(i), 5000.0) for i in range(8)])
+        A.flush()
+        B = Lane.open(d, 'hle', tmp_path / f'b{len(front)}', start_poller=False)
+        B.expect([(f'b{i}', str(i), 100.0 + i) for i in range(8)])
+        B.flush()
+        st = D.tick()
+        g = {n.split('.')[0]: v['grant'] for n, v in st['lanes'].items()}
+        assert g[want] == 4 and sum(g.values()) == 4, (front, g)
+    assert json.loads((tmp_path / 'disp1' / 'dispatch.json').read_text())['front_suites'] == ['hle']
+    assert json.loads((tmp_path / 'disp0' / 'dispatch.json').read_text())['front_suites'] == []
+
+
+def test_drained_sessions_do_not_use_the_new_snapshots_capacity(tmp_path):
+    """mixs-full 11-25: TB2.1 drained to a smaller-slot snapshot; its drained workers still ran 15 sessions while the
+    one new worker had 8 slots, and room = 8 - 15 gave no grants (TB2.1 15 in flight, 96 pending). The lane reports
+    the drained workers' sessions (`drained_in_flight`), still in flight for the budget."""
+    d = tmp_path / 'disp'
+    dsp.main(['init', str(d), '--budget', '40', '--durations', str(table(tmp_path)), '--expect-lanes', '1'])
+    rec, order = pilane.plan(d, 'tb21.r', 'tb21', ['short', 'mid', 'long'], 10)
+    keys = [f'{t}__a{a}__r0' for t, a in order]
+    run = fake_pi_run(tmp_path, order, slots=16, claims=keys[:5])
+    (run / 'workers' / 'w1.json').unlink()
+    jobs = []
+    for cluster, snap, slots, running in (('100', 'pk2-cac7bdf90073', 16, keys[:4]), ('200', 'pk3-cac7bdf90073', 8, keys[4:5])):
+        sub = run / 'jobs' / f'worker-{cluster}.sub'
+        sub.parent.mkdir(exist_ok=True)
+        sub.write_text(f'universe = vanilla\narguments = /x/code/{snap}/aa_evals/common/pi_eval/worker_job.sh {run} {slots}\n')
+        jobs.append({'cluster': cluster, 'n': 1, 'submit_file': str(sub)})
+        (run / 'workers' / f'{cluster}.0-h-1.json').write_text(json.dumps({'heartbeat': q35_now(), 'running': running}))
+    (run / 'jobs.json').write_text(json.dumps(jobs))
+    pilane.register(rec, run)
+    lane = dsp.PiLane(json.loads((d / 'lanes' / 'tb21.r' / 'registration.json').read_text()))
+    (run / 'STOP_WORKERS').write_text('drain cac7bdf90073 pk-cac7bdf90073 pk2-cac7bdf90073\n')
+    s = lane.snapshot(time.time())
+    assert s['capacity'] == 8 and s['in_flight'] == 5 and s['drained_in_flight'] == 4 and s['draining_workers'] == 1
+    (run / 'STOP_WORKERS').unlink()
+    assert lane.snapshot(time.time())['drained_in_flight'] == 0   # nothing drained: every session is on live slots
+
+
+def test_drained_in_flight_counts_only_active_claims_once(tmp_path):
+    """review #632: a drained heartbeat can still list a key that just finished (until its next loop) or a reaped
+    zombie's old claim, and a key could appear in two heartbeats: only active claims count, each once."""
+    d = tmp_path / 'disp'
+    dsp.main(['init', str(d), '--budget', '40', '--durations', str(table(tmp_path)), '--expect-lanes', '1'])
+    rec, order = pilane.plan(d, 'tb21.r', 'tb21', ['short', 'mid', 'long'], 10)
+    keys = [f'{t}__a{a}__r0' for t, a in order]
+    run = fake_pi_run(tmp_path, order, slots=8, claims=keys[:10], done=[(k, 600.0) for k in keys[:3]])
+    (run / 'workers' / 'w1.json').unlink()
+    jobs = []
+    for cluster, snap, slots, running in (('100', 'pk2-cac7bdf90073', 16, keys[:5]), ('101', 'pk2-cac7bdf90073', 16, keys[4:6]),
+                                          ('200', 'pk3-cac7bdf90073', 8, keys[6:10])):
+        sub = run / 'jobs' / f'worker-{cluster}.sub'
+        sub.parent.mkdir(exist_ok=True)
+        sub.write_text(f'universe = vanilla\narguments = /x/code/{snap}/aa_evals/common/pi_eval/worker_job.sh {run} {slots}\n')
+        jobs.append({'cluster': cluster, 'n': 1, 'submit_file': str(sub)})
+        (run / 'workers' / f'{cluster}.0-h-1.json').write_text(json.dumps({'heartbeat': q35_now(), 'running': running}))
+    (run / 'jobs.json').write_text(json.dumps(jobs))
+    pilane.register(rec, run)
+    lane = dsp.PiLane(json.loads((d / 'lanes' / 'tb21.r' / 'registration.json').read_text()))
+    (run / 'STOP_WORKERS').write_text('drain pk2-cac7bdf90073\n')
+    s = lane.snapshot(time.time())
+    # keys 0-2 are done (listed by a stale drained heartbeat), key 4 is listed twice: drained active = 3, 4, 5
+    assert s['in_flight'] == 7 and s['drained_in_flight'] == 3 and s['capacity'] == 8
+    g, _, _ = dsp.decide({'tb21': {'in_flight': s['in_flight'], 'starts': 10, 'credit': 10, 'capacity': 8,
+                                   'worker_capacity': 8, 'gate_paused': False, 'dead': False, 'withdrawable': True,
+                                   'kind': 'pi', 'unspent_since': None, 'drained_in_flight': s['drained_in_flight'],
+                                   'pending': [(5000, 1)] * 20}}, 40, None, 0.0)
+    assert g['tb21'] == 4   # the live worker runs 4 of its 8 slots: exactly 4 more, no credit it cannot spend
+
+
+def drain_view(in_flight, drained, cap, starts=None, pending=20):
+    starts = in_flight if starts is None else starts
+    return {'in_flight': in_flight, 'starts': starts, 'credit': starts, 'capacity': cap, 'worker_capacity': cap,
+            'gate_paused': False, 'dead': False, 'withdrawable': True, 'kind': 'pi', 'unspent_since': None,
+            'drained_in_flight': drained, 'pending': [(5000, 1)] * pending}
+
+
+def test_decide_drain_then_grow_gets_room():
+    """drain-then-grow: 15 sessions on drained workers, one new 8-slot worker with nothing on it. Before: room
+    8 - 15 < 0, no grant. Now the new worker's 8 slots are granted; the budget still counts the 15 drained sessions."""
+    g, _, info = dsp.decide({'tb21': drain_view(15, 15, 8)}, 40, None, 0.0)
+    assert g['tb21'] == 8 and info['used']['tb21'] == 15
+    g, _, _ = dsp.decide({'tb21': drain_view(15, 0, 8)}, 40, None, 0.0)   # the old rule when nothing is drained
+    assert g['tb21'] == 0
+    g, _, info = dsp.decide({'tb21': drain_view(15, 15, 8)}, 20, None, 0.0)   # the budget still binds: 20 - 15 = 5
+    assert g['tb21'] == 5 and info['free'] == 5
+    g, _, _ = dsp.decide({'tb21': drain_view(18, 15, 8)}, 40, None, 0.0)   # 3 already on the new worker: 5 more
+    assert g['tb21'] == 5

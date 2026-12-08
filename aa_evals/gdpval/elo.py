@@ -57,6 +57,65 @@ def fit(obs: list[tuple[str, str, float, float]], anchor: str = EXPERT, anchor_e
     return {p: anchor_elo + SCALE * theta[idx[p]] for p in players}
 
 
+def fit_fixed(obs: list[tuple[str, str, float, float]], fixed: dict[str, float], iters: int = 500,
+              prior: float = 1e-3, max_step: float = 2.0) -> dict[str, float]:
+    """MLE ratings of the players not in `fixed`, the others held at their given Elo (AAI-open v0.4: a model placed
+    against the frozen leaderboard table). The same tiny ridge `prior` as fit(), toward the mean of the fixed ratings,
+    keeps a player who won or lost everything finite. Newton steps are capped at `max_step` (natural-log units) and
+    backtracked until the penalized log-likelihood does not fall: with near-total losses plain Newton jumps between 0
+    and the far tail and can diverge (a Snowflake placement estimate reached 348,472 on 2026-11-29). Returns every
+    player's rating (fixed ones unchanged)."""
+    players = sorted({p for a, b, _, _ in obs for p in (a, b)} | set(fixed))
+    free = [p for p in players if p not in fixed]
+    if not free:
+        return {p: float(fixed[p]) for p in players}
+    ref = float(np.mean(list(fixed.values()))) if fixed else 0.0
+    idx = {p: i for i, p in enumerate(players)}
+    theta = np.array([(fixed[p] - ref) / SCALE if p in fixed else 0.0 for p in players])
+    fi = np.array([idx[p] for p in free])
+    if obs:
+        A = np.array([idx[a] for a, _, _, _ in obs])
+        B = np.array([idx[b] for _, b, _, _ in obs])
+        S = np.array([s for _, _, s, _ in obs], dtype=float)
+        W = np.array([w for _, _, _, w in obs], dtype=float)
+
+    def objective(th):
+        x = th[A] - th[B]
+        return float(np.sum(W * (-S * np.logaddexp(0, -x) - (1 - S) * np.logaddexp(0, x)))
+                     - 0.5 * prior * np.sum(th[fi] ** 2))
+
+    for _ in range(iters if obs else 0):
+        x = np.clip(theta[A] - theta[B], -60, 60)
+        p = 1 / (1 + np.exp(-x))
+        r = W * (S - p)
+        g = np.zeros(len(players))
+        np.add.at(g, A, r)
+        np.add.at(g, B, -r)
+        h = W * p * (1 - p)
+        H = np.zeros((len(players), len(players)))
+        np.add.at(H, (A, A), -h)
+        np.add.at(H, (B, B), -h)
+        np.add.at(H, (A, B), h)
+        np.add.at(H, (B, A), h)
+        g -= prior * theta
+        H -= prior * np.eye(len(players))
+        step = np.linalg.solve(H[np.ix_(fi, fi)], -g[fi])
+        big = np.max(np.abs(step))
+        if big > max_step:
+            step *= max_step / big
+        f0, t = objective(theta), 1.0
+        while True:
+            trial = theta.copy()
+            trial[fi] += t * step
+            if objective(trial) >= f0 - 1e-12 or t < 1e-8:
+                break
+            t /= 2
+        theta = trial
+        if np.max(np.abs(t * step)) < 1e-10:
+            break
+    return {p: (float(fixed[p]) if p in fixed else ref + SCALE * float(theta[idx[p]])) for p in players}
+
+
 def bootstrap(obs_by_task: dict[str, list], n: int = 1000, seed: int = 731, **kw) -> dict[str, tuple[float, float]]:
     """95% percentile CI per player from resampling tasks with replacement."""
     rng = np.random.default_rng(seed)

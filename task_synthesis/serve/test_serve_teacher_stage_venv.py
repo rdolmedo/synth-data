@@ -113,6 +113,10 @@ def test_swap_path_whole_paths_only():
 MAIN_VENV = '/data/aai/venvs/vllm-0.34.0rc1.dev815-g8f3c672dc-cu132'
 # vLLM-main profiles not staged yet, each with its reason (DeepSeek joined after smoke 17980755)
 NOT_YET = {}
+# staged profiles on another venv, each with its venv: the Marin fork built for sm_100 (Mochi SFTs, #646; its
+# flashinfer-cubin / jit-cache files make Lustre imports slow)
+STAGED_OTHER = {('aa-serving', 'sft-mochi-eval'): '/data/aai/venvs/vllm-marin-36cef9c-sm100-cu132-v2',
+                ('aa-serving', 'marin-mochi-sft-eval'): '/data/aai/venvs/vllm-marin-36cef9c-sm100-cu132-v2'}
 
 
 def all_profiles():
@@ -125,10 +129,14 @@ def all_profiles():
 
 def test_main_build_profiles_stage_their_venv():
     """Every profile of a spec on the vLLM-main venv turns stage_venv on (coordinator, after #554), unless listed in
-    NOT_YET; no other profile does (a spec moving to main shows up here)."""
+    NOT_YET; no other profile does (a spec moving to main shows up here), except the STAGED_OTHER ones."""
     for pipeline, slug in sorted(set(all_profiles())):
         on = bool(st.profile_for(slug, pipeline).get('tunables', {}).get('stage_venv'))
-        main = load_teacher(slug)['runtime'].get('venv') == MAIN_VENV
+        venv = load_teacher(slug)['runtime'].get('venv')
+        main = venv == MAIN_VENV
+        if (pipeline, slug) in STAGED_OTHER:
+            assert on and venv == STAGED_OTHER[pipeline, slug], (pipeline, slug, on, venv)
+            continue
         assert on == (main and (pipeline, slug) not in NOT_YET), (pipeline, slug, on, main)
     assert ('aa-serving', 'nemotron35-super-mm-text') in set(all_profiles())
 
@@ -146,8 +154,10 @@ def test_staged_profiles_have_a_current_tar():
     (python -m synth.venv_stage build VENV, in a CPU job) or its servers fall back to /data (~2 min slower)."""
     venvs = {load_teacher(slug)['runtime']['venv'] for pipeline, slug in all_profiles()
              if st.profile_for(slug, pipeline).get('tunables', {}).get('stage_venv')}
-    assert venvs == {MAIN_VENV}
-    if not Path(MAIN_VENV).is_dir():
-        pytest.skip(f'{MAIN_VENV} not mounted')
-    meta, reason = st.venv_stage.check(MAIN_VENV)
-    assert meta, reason
+    assert venvs == {MAIN_VENV, *STAGED_OTHER.values()}
+    mounted = sorted(v for v in venvs if Path(v).is_dir())
+    if not mounted:
+        pytest.skip(f'{sorted(venvs)} not mounted')
+    for v in mounted:
+        meta, reason = st.venv_stage.check(v)
+        assert meta, (v, reason)

@@ -26,7 +26,7 @@ from collections import defaultdict
 from pathlib import Path
 
 from aa_evals.common.pi_eval.run import RUNS_ROOT, main
-from aa_evals.common import jsonl
+from aa_evals.common import jsonl, runpack
 
 DATA = Path('/data/aai/aa_evals/data/tbsci/v0.1.0')
 ENV_CLASS = 'aa_evals.common.harbor_mswea.ns_env:NsSidecarEnvironment'
@@ -122,7 +122,8 @@ TOKENS = re.compile(rb'"totalTokens":\s*(\d+)')
 
 def peak_context(transcript) -> int | None:
     """Largest prompt + completion of one episode's requests: max ``usage.totalTokens`` over the Pi session log
-    (agent/pi/sessions/*.jsonl) in the packed trial or its directory.  Token counts only; no transcript content."""
+    (agent/pi/sessions/*.jsonl) in the packed trial (loose, or in a packed run's _packed.zip, #706) or its directory.
+    Token counts only; no transcript content."""
     if not transcript:
         return None
     p, best = Path(transcript), None
@@ -130,7 +131,7 @@ def peak_context(transcript) -> int | None:
         if p.is_dir():
             blobs = (f.read_bytes() for f in p.glob('**/agent/pi/sessions/*.jsonl'))
         else:
-            tf = tarfile.open(p)
+            tf = tarfile.open(fileobj=runpack.open(p))
             blobs = (tf.extractfile(m).read() for m in tf.getmembers()
                      if m.isfile() and '/agent/pi/sessions/' in m.name and m.name.endswith('.jsonl'))
         for b in blobs:
@@ -247,12 +248,19 @@ def extend(run: Path, defaults: dict) -> dict | None:
     return s
 
 
+def cli_argv(argv) -> list[str]:
+    """TB-Science's argv default: 4 heavy sandboxes per worker, unless --slots is given or a --shape-key names the
+    worker_shapes entry that sets them (#578: worker_profile 'sparse' -> tbsci_lite_sparse's 32 slots, not 4)."""
+    argv = list(argv)
+    if '--slots' not in argv and '--shape-key' not in argv:
+        argv += ['--slots', '4']
+    return argv
+
+
 def cli(argv, defaults):
     """pi_eval's CLI with TB-Science's defaults. The context window is pi_eval's --context-window (M3.0: 131072 by
     default; 262144 for the Qwen3.8 calibration runs), recorded in config.json protocol / protocol_overrides."""
-    argv = list(argv)
-    if '--slots' not in argv:
-        argv += ['--slots', '4']
+    argv = cli_argv(argv)
     main(argv, defaults)
     if '--run-id' in argv and ('--score' in argv or '--status' in argv):
         run = RUNS_ROOT / defaults['bench'] / argv[argv.index('--run-id') + 1]

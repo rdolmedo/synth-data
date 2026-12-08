@@ -46,7 +46,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from aa_evals.common import fastio, protocol
+from aa_evals.common import fastio, protocol, runpack
 from aa_evals.common.pi_eval import port
 from aa_evals.gdpval import elo
 from aa_evals.gdpval import run as G
@@ -338,7 +338,8 @@ def main(argv=None):
         if not a.model:
             ap.error('--model is required')
         return init(a)
-    if a.cmd == 'collect':
+    if a.cmd == 'collect':   # it writes the GDPval run's attempts: never into a packed run (#706)
+        runpack.refuse_packed(G.RUNS / a.run_id, 'collect')
         return collect(a)
     run_dir = G.RUNS / a.run_id
     cfg = json.loads((run_dir / 'config.json').read_text())

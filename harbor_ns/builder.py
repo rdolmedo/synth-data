@@ -10,6 +10,12 @@
   by a path resolver that keeps every write inside the rootfs.
 * The result is ``<images>/<key>/rootfs`` plus ``meta.json`` (env, workdir,
   user, entrypoint/cmd); ``key`` is a content hash of the build context.
+* Built images are persisted to the shared cache (``<shared>/images/<key>.json``)
+  as a delta on the base they were built FROM (``<key>.delta.sqfs``, #704,
+  layers.py), or as a full squashfs (``<key>.sqfs``) when there is a reason
+  (``HARBOR_NS_IMAGE_LAYOUT=flat``, FROM scratch, no persisted base, a failed
+  verification, a delta not clearly smaller). Other nodes unpack either into the
+  same flat rootfs. Bases in ``<shared>/bases`` must stay while deltas use them.
 
 Every rootfs also gets the cluster compatibility shims: apt runs its sandbox as
 root, and glibc images preload nsfake.so (see nsfake.c).
@@ -44,6 +50,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import dockerfile as dfp
+from . import layers
 from .sandbox import (BUILD_MEMORY_KILLED, BUILD_MEMORY_MB, RuntimeConfig, build_run, package_cache, package_cache_env,
                       proxy_env, proxy_url)
 
@@ -65,6 +72,11 @@ _PLATFORM_ARG_RE = re.compile(r"(?mi)^\s*ARG\s+(" + "|".join(PLATFORM_ARGS) + r"
 
 class BuildError(RuntimeError):
     pass
+
+
+class StaleImage(Exception):
+    """A persisted delta image that can never be unpacked as recorded (its base is gone or changed, or the delta does
+    not match its record): the image is rebuilt and the persisted one replaced."""
 
 
 def _resolve_user(rootfs: Path, spec: str) -> tuple[int, int, str] | None:
@@ -762,9 +774,13 @@ class ImageStore:
                 # base unpack hit ENOSPC fell through to a registry pull of local/tasksynth-sci, "denied").
                 for space_try in (0, 1):
                     try:
+                        src = _sqfs_stat(shared)
                         await self._run(["unsquashfs", "-q", "-n", "-no-xattrs", "-d", str(rootfs), str(shared)],
                                         dest / "pull.log")
                         meta = ImageMeta.from_json(json.loads(shared.with_suffix(".json").read_text()))
+                        if src is not None and src == _sqfs_stat(shared):
+                            # which squashfs bytes this rootfs is: delta images on this base reuse it (#704)
+                            _write_meta(dest / "source.json", {"sqfs": str(shared), **src})
                         _write_meta(metaf, meta.to_json())
                         if not meta.oci:
                             meta = await self._refresh_oci(ref, meta, metaf)
@@ -829,28 +845,245 @@ class ImageStore:
                     pass
         return meta
 
-    def _persist_squashfs(self, rootfs: Path, dest: Path, meta: dict) -> None:
-        """Pack a rootfs to squashfs on local disk, then copy it to shared storage."""
+    def _persist_squashfs(self, rootfs: Path, dest: Path, meta: dict, replace: bool = False) -> bool:
+        """Pack a rootfs to squashfs on local disk, then copy it to shared storage (True: written). replace: overwrite
+        an existing one (a delta image whose base is gone, see build)."""
         tmp = self.local_root / "tmp" / f"{dest.name}.{os.getpid()}.{time.time_ns()}"
         try:
-            if _exists(dest):
-                return
+            if _exists(dest) and not replace:
+                return False
             dest.parent.mkdir(parents=True, exist_ok=True)
             r = subprocess.run(["mksquashfs", str(rootfs), str(tmp), "-comp", "zstd", "-quiet",
                                 "-no-progress", "-processors", "8"], capture_output=True)
             if r.returncode != 0:
-                return
+                return False
             part = dest.with_name(dest.name + f".partial{os.getpid()}")
             shutil.copyfile(tmp, part)
             os.replace(part, dest)
-            dest.with_suffix(".json").write_text(json.dumps(meta, indent=1))
+            _write_meta(dest.with_suffix(".json"), meta)   # whole or not at all (a reader decides the layout by it)
+            return True
         except OSError:
-            pass
+            return False
         finally:
             try:
                 os.unlink(tmp)
             except OSError:
                 pass
+
+    # ---------------- persisted task images: flat, or a delta on their base (#704, see layers.py)
+    def _shared_image(self, key: str) -> tuple[Path, Path, Path]:
+        """(<key>.sqfs flat image, <key>.delta.sqfs delta, <key>.json meta + "layout") in the shared cache."""
+        d = self.shared_root / "images"
+        return d / f"{key}.sqfs", d / f"{key}.delta.sqfs", d / f"{key}.json"
+
+    def _shared_base(self, ref: str) -> Path:
+        return self.shared_root / "bases" / f"{_safe_name(ref)}.sqfs"
+
+    @staticmethod
+    def _base_manifest(rootfs: Path) -> dict:
+        """layers.scan of a local base rootfs, cached next to it (a base dir is deleted whole when evicted)."""
+        path = rootfs.parent / "layers-manifest.json"
+        info = {"rootfs_ino": os.stat(rootfs).st_ino}
+        m = layers.load_manifest(path, **info)
+        if m is None:
+            m = layers.scan(rootfs)
+            layers.save_manifest(path, m, **info)
+        return m
+
+    def _verify_base_source(self, rootfs: Path, shared: Path, sha: str) -> bool:
+        """(blocking) Once per node and base: is a local base rootfs that was not unpacked from `shared` by this code
+        (pulled from the registry here, or unpacked before source.json existed) the same tree as `shared`? Compared
+        with a fresh unpack; recorded in source.json when it is."""
+        bdir = rootfs.parent
+        with file_lock(self.local_root / "locks" / f"basecheck-{bdir.name}.lock"):
+            try:
+                if json.loads((bdir / "source.json").read_text()).get("sha256") == sha:
+                    return True
+            except (OSError, ValueError):
+                pass
+            tmp = self.local_root / "tmp" / f"basecheck-{bdir.name}-{os.getpid()}-{time.time_ns()}"
+            try:
+                st = _sqfs_stat(shared)
+                r = subprocess.run(["unsquashfs", "-q", "-n", "-no-xattrs", "-d", str(tmp), str(shared)],
+                                   capture_output=True)
+                if r.returncode != 0 or st is None or st != _sqfs_stat(shared) or layers.sqfs_sha256(shared) != sha:
+                    return False
+                local = layers.scan(rootfs)   # afresh, not the cached manifest: this check is what trusts the tree
+                if layers.compare(layers.scan(tmp), local, limit=1):
+                    return False
+                layers.save_manifest(bdir / "layers-manifest.json", local, rootfs_ino=os.stat(rootfs).st_ino)
+                _write_meta(bdir / "source.json", {"sqfs": str(shared), **st, "sha256": sha, "verified": True})
+                return True
+            except (OSError, layers.DeltaError):
+                return False
+            finally:
+                layers.remove_tree(tmp)
+
+    async def _delta_base(self, ref: str, sha: str, token: str, local_only: bool = False) -> Path | None:
+        """The local rootfs of base `ref`, pinned for `token` (the caller unpins its parent), if it is the tree of the
+        shared base squashfs with this sha256; None (unpinned) if that cannot be established. local_only: only a base
+        already on this node, as recorded at its unpack (no pull or unpack, no one-time check)."""
+        loop = asyncio.get_running_loop()
+        shared = self._shared_base(ref)
+        if local_only:
+            bdir = self.local_root / "bases" / _safe_name(ref)
+            if not (bdir / "meta.json").exists() or not await loop.run_in_executor(None, self.claim, bdir, token):
+                return None
+            rootfs = bdir / "rootfs"
+        else:
+            for _ in range(3):
+                rootfs, _meta = await self.ensure_base(ref)
+                if await loop.run_in_executor(None, self.claim, rootfs.parent, token):
+                    break
+            else:
+                return None
+        try:
+            src = json.loads((rootfs.parent / "source.json").read_text())
+        except (OSError, ValueError):
+            src = {}
+        cur = _sqfs_stat(shared)
+        if src.get("sha256") == sha or (cur is not None and src.get("size") == cur["size"]
+                                        and src.get("mtime_ns") == cur["mtime_ns"]):
+            return rootfs   # unpacked from these bytes (the caller checked their sha256)
+        if not local_only and await loop.run_in_executor(None, self._verify_base_source, rootfs, shared, sha):
+            return rootfs
+        self.unmark_in_use(rootfs.parent, token)
+        return None
+
+    def _make_delta(self, base_root: Path, d: Path) -> tuple[Path, dict]:
+        """(blocking) layers.make_delta of image dir `d` on a local base rootfs, in d/.delta-work."""
+        work = d / ".delta-work"
+        layers.remove_tree(work)
+        base = self._base_manifest(base_root)
+        image = layers.scan(d / "rootfs")
+        return layers.make_delta(base_root, base, d / "rootfs", image, work, processors=8)
+
+    async def _persist_delta(self, key: str, d: Path, meta_d: dict, replace: bool = False) -> dict:
+        """Persist image dir `d` as a delta on its base; raises layers.DeltaError (persist flat instead)."""
+        loop = asyncio.get_running_loop()
+        try:
+            ref = json.loads((d / "base-ref.json").read_text())["ref"]
+        except (OSError, ValueError, KeyError):
+            raise layers.DeltaError("the final stage is not FROM a base image (FROM scratch, or no build record)") \
+                from None
+        base_sqfs = self._shared_base(ref)
+        if not (_exists(base_sqfs) and _exists(base_sqfs.with_suffix(".json"))):
+            raise layers.DeltaError(f"base {ref} is not persisted in {base_sqfs.parent}")
+        try:
+            sha = await loop.run_in_executor(None, layers.sqfs_sha256, base_sqfs)
+            base_bytes = base_sqfs.stat().st_size
+        except OSError as e:
+            raise layers.DeltaError(f"base {ref}: {e}") from e
+        token = f"persist-{os.getpid()}-{secrets.token_hex(4)}"
+        base_root = await self._delta_base(ref, sha, token)
+        if base_root is None:
+            raise layers.DeltaError(f"the local copy of base {ref} is not the tree of {base_sqfs}")
+        work = d / ".delta-work"
+        try:
+            out, layout = await loop.run_in_executor(None, self._make_delta, base_root, d)
+        finally:
+            self.unmark_in_use(base_root.parent, token)
+        flat, delta, js = self._shared_image(key)
+        layout.update(base=ref, base_sha256=sha, base_bytes=base_bytes, file=delta.name)
+
+        def publish():
+            part = delta.with_name(delta.name + f".partial{os.getpid()}")
+            try:
+                if not replace and _exists(js) and (_exists(flat) or _exists(delta)):
+                    return   # another node persisted it meanwhile
+                shutil.copyfile(out, part)
+                os.replace(part, delta)
+                # the json last: a reader that sees the delta layout finds the delta it describes (sha256 checked)
+                _write_meta(js, {**meta_d, "layout": layout})
+            except OSError as e:
+                part.unlink(missing_ok=True)
+                raise layers.DeltaError(f"writing {delta} failed: {e}") from e
+            finally:
+                layers.remove_tree(work)
+        await loop.run_in_executor(None, publish)
+        return layout
+
+    async def _persist_image(self, key: str, d: Path, meta_d: dict, replace: bool = False) -> None:
+        """Persist a built image to the shared cache: a delta on its base unless HARBOR_NS_IMAGE_LAYOUT=flat or there
+        is a reason (no persisted base, FROM scratch, a failed verification, a delta not clearly smaller), which is
+        logged in <image>/persist.json and in the json's "layout". replace: overwrite what is there (a delta whose
+        base is gone or changed)."""
+        flat, delta, js = self._shared_image(key)
+        if not replace and _exists(js) and (_exists(flat) or _exists(delta)):
+            return
+        loop = asyncio.get_running_loop()
+        t0 = time.time()
+        mode = layers.image_layout()
+        reason = f"{layers.LAYOUT_ENV}=flat"
+        if mode == "delta":
+            try:
+                layout = await self._persist_delta(key, d, meta_d, replace)
+                _note_persist(d, {"layout": layout["format"], "base": layout["base"], "bytes": layout["bytes"],
+                                  "delta_bytes": layout["delta_bytes"], "image_bytes": layout["image_bytes"],
+                                  "seconds": round(time.time() - t0, 1), "replace": replace})
+                return
+            except layers.DeltaError as e:
+                reason = str(e)
+            except Exception as e:  # noqa: BLE001  (never fail a build over its delta: persist it flat)
+                reason = f"delta persist failed: {e!r}"
+        record = dict(meta_d)
+        if mode == "delta":
+            record["layout"] = {"format": "flat", "reason": reason[:500]}
+        ok = await loop.run_in_executor(None, self._persist_squashfs, d / "rootfs", flat, record, replace)
+        if ok and replace:
+            try:
+                delta.unlink(missing_ok=True)
+            except OSError:
+                pass
+        _note_persist(d, {"layout": "flat", "reason": reason[:2000], "written": ok,
+                          "seconds": round(time.time() - t0, 1), "replace": replace})
+
+    async def _unpack_delta(self, key: str, d: Path, layout: dict) -> None:
+        """Unpack a delta image into d/rootfs: a reflink copy of the base if this node already has it (unpacked from
+        the recorded bytes), else an unpack of the shared base squashfs (sha256 checked) straight into the image (no
+        local base is created for it: a node that only runs trials keeps one tree per image in its scratch, as with
+        flat images), then the delta over it. StaleImage when the base is gone or changed, or the delta does not
+        match its record (the caller rebuilds and replaces it)."""
+        from . import owners  # noqa: PLC0415
+
+        loop = asyncio.get_running_loop()
+        flat, delta, js = self._shared_image(key)
+        ref = layout["base"]
+        base_sqfs = self._shared_base(ref)
+        if not (_exists(base_sqfs) and _exists(base_sqfs.with_suffix(".json"))):
+            raise StaleImage(f"its base {ref} is gone from {base_sqfs.parent}")
+        sha = await loop.run_in_executor(None, layers.sqfs_sha256, base_sqfs)
+        if sha != layout.get("base_sha256"):
+            raise StaleImage(f"its base {ref} changed: sha256 {sha[:12]}, recorded {str(layout.get('base_sha256'))[:12]}")
+        log = d / "unpack.log"
+        local = d / "delta.sqfs"
+        try:
+            await loop.run_in_executor(None, shutil.copyfile, delta, local)
+        except FileNotFoundError:
+            raise StaleImage(f"{delta} is missing") from None
+        if await loop.run_in_executor(None, layers.sha256_file, local) != layout.get("sha256"):
+            raise StaleImage(f"{delta} does not match its record in {js.name}")
+        token = f"unpack-{os.getpid()}-{secrets.token_hex(4)}"
+        base_root = await self._delta_base(ref, sha, token, local_only=True)
+        with open(log, "a") as f:
+            f.write(f"harbor_ns: delta image on {ref} ({layout.get('bytes')} bytes); base from "
+                    f"{base_root or base_sqfs}\n")
+        try:
+            if base_root is not None:
+                await loop.run_in_executor(None, layers.reflink_copy, base_root, d / "rootfs")
+            else:
+                await self._run(["unsquashfs", "-q", "-n", "-no-xattrs", "-d", str(d / "rootfs"), str(base_sqfs)], log)
+        finally:
+            if base_root is not None:
+                self.unmark_in_use(base_root.parent, token)
+        try:
+            await loop.run_in_executor(None, layers.apply_delta, d / "rootfs", local, layout, log)
+        except RuntimeError as e:
+            raise BuildError(str(e)) from e
+        if owners.wanted():
+            await loop.run_in_executor(None, owners.owners_from_delta, local, d / "rootfs", d / "owners.json", log)
+        _write_meta(d / "layout.json", layout)
+        local.unlink(missing_ok=True)
 
     # ---------------- local cache bookkeeping (LRU eviction, in-use markers)
     def touch(self, image_dir: Path) -> None:
@@ -1126,12 +1359,21 @@ class ImageStore:
         from . import owners  # noqa: PLC0415
 
         d = self.image_dir(key)
-        if not owners.wanted() or (d / "owners.json").exists() or not (d / "unpack.log").exists():
+        if not owners.wanted() or (d / "owners.json").exists() or not (d / "unpack.log").exists() \
+                or not self.shared_root:
             return
-        shared = self.shared_root / "images" / f"{key}.sqfs" if self.shared_root else None
-        if _exists(shared):
-            await asyncio.get_running_loop().run_in_executor(
-                None, owners.owners_from_sqfs, shared, d / "owners.json", d / "unpack.log")
+        flat, delta, _ = self._shared_image(key)
+        loop = asyncio.get_running_loop()
+        try:
+            layout = json.loads((d / "layout.json").read_text())
+        except (OSError, ValueError):
+            layout = {}
+        if layout.get("format") == layers.FORMAT:   # unpacked from a delta (#704)
+            if _exists(delta):
+                await loop.run_in_executor(None, owners.owners_from_delta, delta, d / "rootfs", d / "owners.json",
+                                           d / "unpack.log")
+        elif _exists(flat):
+            await loop.run_in_executor(None, owners.owners_from_sqfs, flat, d / "owners.json", d / "unpack.log")
 
     def load(self, key: str) -> tuple[Path, ImageMeta] | None:
         d = self.image_dir(key)
@@ -1170,36 +1412,67 @@ class ImageStore:
                 subprocess.run(["chmod", "-R", "u+rwX", str(d)], check=False)
                 shutil.rmtree(d, ignore_errors=True)
             d.mkdir(parents=True)
-            shared = self.shared_root / "images" / f"{key}.sqfs" if self.shared_root and self.persist_images else None
-            if _exists(shared) and _exists(shared.with_suffix(".json")):
-                # Built before (maybe on another node): unpack instead of rebuilding. -no-xattrs: a rootless
-                # unpack cannot restore security.capability (unsquashfs then exits 2, which used to trigger a
-                # full rebuild that depends on package mirrors being up); a rootless build has none either.
-                for space_try in (0, 1):
+            persisted = self._shared_image(key) if self.shared_root and self.persist_images else None
+            stale = None   # why a persisted delta can't be used: the rebuild replaces it
+            if persisted and _exists(persisted[2]) and (_exists(persisted[0]) or _exists(persisted[1])):
+                # Built before (maybe on another node): unpack instead of rebuilding. The json says how it was
+                # persisted: a full flat squashfs (<key>.sqfs), or a delta on its base (<key>.delta.sqfs, #704).
+                flat, delta, js = persisted
+                space_tries = relayouts = 0
+                while True:
+                    fmt = None
                     try:
-                        await self._run(["unsquashfs", "-q", "-n", "-no-xattrs", "-d", str(d / "rootfs"),
-                                         str(shared)], d / "unpack.log")
-                        # Nor can it set user xattrs on read-only files, so nsfake's owner records are read from a
-                        # squashfuse mount instead (owners.json; multi-uid sandboxes replay them, see owners.py).
-                        from . import owners  # noqa: PLC0415
-                        if owners.wanted():
-                            await asyncio.get_running_loop().run_in_executor(
-                                None, owners.owners_from_sqfs, shared, d / "owners.json", d / "unpack.log")
-                        meta_d = json.loads(shared.with_suffix(".json").read_text())
+                        meta_d = json.loads(js.read_text())
+                        layout = meta_d.pop("layout", None)
+                        layout = layout if isinstance(layout, dict) else {}
+                        fmt = layout.get("format") or "flat"
+                        if fmt == layers.FORMAT:
+                            await self._unpack_delta(key, d, layout)
+                        elif fmt == "flat":
+                            # -no-xattrs: a rootless unpack cannot restore security.capability (unsquashfs then exits
+                            # 2, which used to trigger a full rebuild that depends on package mirrors being up); a
+                            # rootless build has none either.
+                            await self._run(["unsquashfs", "-q", "-n", "-no-xattrs", "-d", str(d / "rootfs"),
+                                             str(flat)], d / "unpack.log")
+                            # Nor can it set user xattrs on read-only files, so nsfake's owner records are read from
+                            # a squashfuse mount instead (owners.json; multi-uid sandboxes replay them, see owners.py).
+                            from . import owners  # noqa: PLC0415
+                            if owners.wanted():
+                                await asyncio.get_running_loop().run_in_executor(
+                                    None, owners.owners_from_sqfs, flat, d / "owners.json", d / "unpack.log")
+                                if not (d / "owners.json").exists() and _layout_format(js) not in (None, fmt):
+                                    # converted (migrate_delta) between the unpack and the squashfuse mount: the
+                                    # flat squashfs is gone, so unpack again from what the json says now
+                                    raise OSError(f"{flat} was converted while it was unpacked")
+                        else:
+                            raise BuildError(f"{js}: unknown image layout {fmt!r} (a newer harbor_ns?)")
                         _write_meta(d / "meta.json", meta_d)
                         return key, d / "rootfs", ImageMeta.from_json(meta_d)
-                    except (BuildError, OSError, ValueError) as e:
+                    except StaleImage as e:
+                        stale = str(e)
+                        subprocess.run(["chmod", "-R", "u+rwX", str(d)], check=False)
+                        shutil.rmtree(d, ignore_errors=True)
+                        d.mkdir(parents=True, exist_ok=True)
+                        with open(d / "build.log", "ab") as f:
+                            f.write(f"[harbor_ns] the persisted image can't be unpacked ({stale}); building it again "
+                                    f"and replacing it\n".encode())
+                        break
+                    except (BuildError, OSError, ValueError, KeyError, TypeError) as e:
                         nospace = out_of_space(e, d / "unpack.log")
                         subprocess.run(["chmod", "-R", "u+rwX", str(d)], check=False)
                         shutil.rmtree(d, ignore_errors=True)
                         d.mkdir(parents=True, exist_ok=True)
                         free0 = _free_gb(self.local_root)   # after this attempt's own cleanup
                         if not nospace:
+                            if not relayouts and fmt is not None and _layout_format(js) not in (None, fmt):
+                                relayouts += 1   # converted (harbor_ns.migrate_delta) while it was read: again
+                                continue
                             break   # a damaged squashfs etc.: rebuild from the Dockerfile, as before
                         # the scratch ran out of space: evict (force) and unpack once more; never a rebuild (it can
                         # differ from the persisted image, and needs the same space)
-                        if space_try or not (await self._recover_space(free0))["retry"]:
-                            raise BuildError(f"unpacking {shared} ran out of scratch space") from e
+                        if space_tries or not (await self._recover_space(free0))["retry"]:
+                            raise BuildError(f"unpacking {js.with_suffix('')} ran out of scratch space") from e
+                        space_tries += 1
             log = d / "build.log"
             t0 = time.time()
             tag = _build_tag(label or key)
@@ -1244,8 +1517,8 @@ class ImageStore:
                 meta_d["proxy_failures_last_attempt"] = failures
             _write_meta(d / "meta.json", meta_d)
             await loop.run_in_executor(None, lambda: self._log_scratch(label or key, key, True, t0, _tree_bytes(d)))
-            if shared is not None:
-                await loop.run_in_executor(None, self._persist_squashfs, d / "rootfs", shared, meta_d)
+            if persisted is not None:
+                await self._persist_image(key, d, meta_d, replace=stale is not None)
             return key, d / "rootfs", meta
         finally:
             self._lock_release(lock)
@@ -1372,13 +1645,23 @@ class ImageStore:
                         changed = True
         ignore = _load_dockerignore(ctx)
         built: dict[int, tuple[Path, ImageMeta]] = {}
+        froms: dict[int, str | int | None] = {}   # stage -> the base ref it was copied from (int: a stage)
         with open(log, "ab") as lf:
             for s in stages:
                 if s.index not in needed:
                     continue
                 sroot = d / ("rootfs" if s.index == len(stages) - 1 else f"stage{s.index}")
-                meta = await self._build_stage(s, stages, names, built, global_args, ctx, ignore, sroot, lf)
+                meta = await self._build_stage(s, stages, names, built, global_args, ctx, ignore, sroot, lf, froms)
                 built[s.index] = (sroot, meta)
+        # The base the final rootfs grew from (through `FROM <stage>` chains): a delta is persisted against it (#704).
+        root = froms.get(len(stages) - 1)
+        for _ in range(len(stages)):
+            if not isinstance(root, int):
+                break
+            root = froms.get(root)
+        (d / "base-ref.json").unlink(missing_ok=True)
+        if isinstance(root, str):
+            _write_meta(d / "base-ref.json", {"ref": root})
         final_root, final_meta = built[len(stages) - 1]
         self.install_shims(final_root, _detect_libc(final_root))
         if ensure_tmux:
@@ -1401,16 +1684,21 @@ class ImageStore:
                 shutil.rmtree(p, ignore_errors=True)
         return built[len(stages) - 1][1]
 
-    async def _build_stage(self, s, stages, names, built, global_args, ctx: Path, ignore, sroot: Path, lf) -> ImageMeta:
+    async def _build_stage(self, s, stages, names, built, global_args, ctx: Path, ignore, sroot: Path, lf,
+                           froms: dict | None = None) -> ImageMeta:
         lf.write(f"\n===== stage {s.index} FROM {s.base} =====\n".encode())
         lf.flush()
         base_l = s.base.lower()
         token = f"build-{os.getpid()}-{time.time_ns()}"
         pinned = False
+        if froms is None:
+            froms = {}
         if base_l in names and names[base_l] in built:
             src_root, bmeta = built[names[base_l]]
+            froms[s.index] = names[base_l]
         elif base_l == "scratch":
             src_root, bmeta = None, ImageMeta()
+            froms[s.index] = None
         else:
             base = s.base
             uses_apk = any(i.cmd == "RUN" and re.search(r"\bapk\b", i.raw + "".join(h.content for h in i.heredocs))
@@ -1418,6 +1706,7 @@ class ImageStore:
             if not uses_apk and debianize_ref(base) != base:
                 lf.write(f"    harbor_ns: base {base} -> {debianize_ref(base)} (musl can't run nsfake)\n".encode())
                 base = debianize_ref(base)
+            froms[s.index] = base
             src_root, bmeta = await self.ensure_base(base)
             # pinned like a trial's image (claim): evicted between ensure_base and the pin -> unpack/pull it again
             loop = asyncio.get_running_loop()
@@ -1841,6 +2130,30 @@ def _free_gb(path: Path) -> float | None:
         st = os.statvfs(path)
         return st.f_bavail * st.f_frsize / 1e9
     except OSError:
+        return None
+
+
+def _sqfs_stat(p: Path) -> dict | None:
+    try:
+        st = os.stat(p)
+    except OSError:
+        return None
+    return {"size": st.st_size, "mtime_ns": st.st_mtime_ns}
+
+
+def _note_persist(d: Path, record: dict) -> None:
+    """<image>/persist.json: how the image was persisted (delta or flat, and why flat)."""
+    try:
+        _write_meta(d / "persist.json", {"time": round(time.time(), 1), **record})
+    except OSError:
+        pass
+
+
+def _layout_format(js: Path) -> str | None:
+    """The layout a persisted image's json records now ("flat" for an image from before layouts), None if unreadable."""
+    try:
+        return (json.loads(js.read_text()).get("layout") or {}).get("format") or "flat"
+    except (OSError, ValueError, AttributeError):
         return None
 
 

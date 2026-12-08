@@ -33,13 +33,13 @@ def git_sha():
     r = subprocess.run(['git', '-C', str(REPO), 'rev-parse', 'HEAD'], capture_output=True, text=True)
     dirty = subprocess.run(['git', '-C', str(REPO), 'status', '--porcelain', 'aa_evals/gdppdf', 'aa_evals/judges', 'aa_evals/tracejudge',
                             'aa_evals/common/protocol.py', 'aa_evals/common/serving.py', 'aa_evals/common/aai_open.py',
-                            'tb_agents'],
+                            'aa_evals/common/runpack.py', 'tb_agents'],
                            capture_output=True, text=True).stdout.strip()
     return r.stdout.strip() + ('-dirty' if dirty else '')
 
 
 def freeze(dst):
-    """Copy aa_evals/{__init__,gdppdf/*.py,judges/*.py,tracejudge/*.py,common/{__init__,protocol,serving,aai_open}.py} to dst/aa_evals
+    """Copy aa_evals/{__init__,gdppdf/*.py,judges/*.py,tracejudge/*.py,common/{__init__,protocol,serving,aai_open,runpack}.py} to dst/aa_evals
     and tb_agents/*.py (run.py imports its response budget for every request) to dst/tb_agents; return dst."""
     dst = Path(dst)
     if dst.exists():
@@ -50,7 +50,8 @@ def freeze(dst):
     for sub in ('gdppdf', 'judges', 'tracejudge'):
         for f in (REPO / 'aa_evals' / sub).glob('*.py'):
             shutil.copy2(f, dst / 'aa_evals' / sub / f.name)
-    for name in ('__init__.py', 'protocol.py', 'serving.py', 'aai_open.py'):   # not the agentic harnesses under common/
+    # not the agentic harnesses under common/; runpack: tracejudge reads packed runs through it (#706)
+    for name in ('__init__.py', 'protocol.py', 'serving.py', 'aai_open.py', 'runpack.py'):
         shutil.copy2(REPO / 'aa_evals' / 'common' / name, dst / 'aa_evals' / 'common' / name)
     disp = REPO / 'aa_evals' / 'common' / 'dispatch'   # --dispatch (#344): the lane and its duration table
     (dst / 'aa_evals' / 'common' / 'dispatch').mkdir()

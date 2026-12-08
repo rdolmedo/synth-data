@@ -18,22 +18,18 @@ import gzip
 import hashlib
 import io
 import json
-import os
-import tarfile
 import time
 from pathlib import Path
 
 from .common import durable_write  # noqa: E402
+from aa_evals.common import runpack  # noqa: E402  (pi_eval runs may be packed once finished, #706)
 
 TEACHER = 'nemotron35-super'
 BATCH = 50
 
 
 def read_json(p, default=None):
-    try:
-        return json.loads(Path(p).read_text())
-    except (OSError, ValueError):
-        return default
+    return runpack.read_json(p, default)
 
 
 def write_json(p, obj):
@@ -59,11 +55,11 @@ def attempt_line(adir):
     if not out or out.get('infrastructure_failure'):
         return None
     tar = adir / 'trial.tar.gz'
-    if not tar.exists():
+    if not runpack.exists(tar):
         return None
     from aa_evals.common.pi_eval import finish_map
     sessions, first, logs = [], None, {}
-    with tarfile.open(tar) as tf:
+    with runpack.open_tar(tar) as tf:
         for m in tf:
             if not m.isfile():
                 continue
@@ -114,18 +110,19 @@ class Exporter:
         from aa_evals.common.pi_eval import finish_map
         finish_map.run_settings(str(run))   # a v3 notice run is refused before any of its attempts is buffered
         att = Path(run) / 'attempts'
-        if not att.is_dir():
+        if not runpack.isdir(att):
             return
-        for e in os.scandir(att):
-            rid = f'{Path(run).name}/{e.name}'
+        for name in runpack.listdir(att):
+            path = att / name
+            rid = f'{Path(run).name}/{name}'
             if rid in self.meta or rid in self.skipped or rid in {x['id'] for x in self.buf}:
                 continue
-            if not os.path.exists(os.path.join(e.path, 'outcome.json')):
+            if not runpack.exists(path / 'outcome.json'):
                 continue
-            line = attempt_line(Path(e.path))
+            line = attempt_line(path)
             if line is None:
-                o = read_json(os.path.join(e.path, 'outcome.json'), {}) or {}
-                if o.get('infrastructure_failure') or os.path.exists(os.path.join(e.path, 'trial.tar.gz')):
+                o = read_json(path / 'outcome.json', {}) or {}
+                if o.get('infrastructure_failure') or runpack.exists(path / 'trial.tar.gz'):
                     self.skipped.add(rid)   # else the trial archive may still be on its way
                 continue
             self.buf.append(line)

@@ -8,11 +8,10 @@ from __future__ import annotations
 
 import json
 import os
-import tarfile
 import tempfile
 from pathlib import Path
 
-from aa_evals.common import jsonl
+from aa_evals.common import jsonl, runpack   # pi_eval runs may be packed once finished (#706)
 from aa_evals.common.harbor_mswea.queue import read
 
 ENVIRONMENT_CLASS = 'aa_evals.common.pi_eval.task_inputs_env:NsTaskInputsEnvironment'
@@ -101,14 +100,15 @@ def launch(args: list[str]) -> None:
 def status(pi_run: Path) -> dict:
     """pi_eval.run.status without its harbor imports: queue counts, resolved attempts by status and end."""
     q = pi_run / 'queue'
-    names = lambda d, suf='': {p.name.removesuffix(suf) for p in (q / d).glob('*')} if (q / d).exists() else set()
+    names = lambda d, suf='': {p.removesuffix(suf) for p in runpack.listdir(q / d) if not p.startswith('.')} \
+        if runpack.isdir(q / d) else set()   # noqa: E731
     done, claims = names('done', '.json'), names('claims')
     rows = resolved(pi_run)
     ends: dict[str, int] = {}
     for r in rows:
         e = end_of(r) if r['status'] == 'ok' else 'infra'
         ends[e] = ends.get(e, 0) + 1
-    return {'run': str(pi_run), 'items': len((q / 'items.txt').read_text().split('\n')) - 1,
+    return {'run': str(pi_run), 'items': len(runpack.read_text(q / 'items.txt').split('\n')) - 1,
             'physical_done': len(done), 'active': len(claims - done), 'resolved': len(rows), 'ends': ends,
             'admission': read(q / 'admission.json')}
 
@@ -134,7 +134,7 @@ def stats(row: dict) -> dict:
 
 
 def attempt_record(pi_run: Path, row: dict) -> dict:
-    return read(pi_run / 'attempts' / row['key'] / 'outcome.json', {}) or {}
+    return runpack.read_json(pi_run / 'attempts' / row['key'] / 'outcome.json', {}) or {}
 
 
 VISIBILITY_SEC = 3600   # how long an attempt's archive may lag its record (Lustre) before it counts as lost
@@ -143,7 +143,7 @@ VISIBILITY_SEC = 3600   # how long an attempt's archive may lag its record (Lust
 def _younger(path: Path, sec: float = VISIBILITY_SEC) -> bool:
     import time
     try:
-        return time.time() - path.stat().st_mtime < sec
+        return time.time() - runpack.getmtime(path) < sec
     except OSError:
         return True
 
@@ -169,7 +169,7 @@ def extract(pi_run: Path, row: dict, dest: Path, artifacts: list[str]) -> dict:
            'links': []}
     rec_path = pi_run / 'attempts' / row['key'] / 'outcome.json'
     if not rec:
-        out['permanent'] = not _younger(rec_path) and rec_path.exists()
+        out['permanent'] = not _younger(rec_path) and runpack.exists(rec_path)
         out['why'] = 'attempt record not readable' + ('' if out['permanent'] else ' yet')
         return out
     if rec.get('pack_error'):
@@ -178,14 +178,14 @@ def extract(pi_run: Path, row: dict, dest: Path, artifacts: list[str]) -> dict:
     if not trial:
         out['why'] = 'no trial_dir_in_archive in the attempt record'
         return out
-    if not archive.is_file():
+    if not runpack.isfile(archive):
         out['permanent'] = not _younger(rec_path)
         out['why'] = f'trial archive missing: {archive}'
         return out
     prefixes = [f'{trial}/artifacts/{a.strip("/")}' for a in artifacts]
     manifest_name = f'{trial}/artifacts/manifest.json'
     with tempfile.TemporaryDirectory(dir=os.environ.get('_CONDOR_SCRATCH_DIR') or None) as tmp, \
-            tarfile.open(archive) as tf:
+            runpack.open_tar(archive) as tf:
         members, session, has_trial = [], None, False
         for m in tf.getmembers():
             n = m.name

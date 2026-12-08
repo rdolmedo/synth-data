@@ -137,5 +137,120 @@ class Passes(unittest.TestCase):
         self.assertEqual(writes, [['x0'], ['x0', 'x1'], ['x0', 'x1', 'x2'], ['x0', 'x1', 'x2']])
 
 
+
+# ---------------------------------------------------------------- #708 capped compaction: one segment per window
+DEEPSEEK = load_teacher('deepseek-v41-flash-1017')
+FIXTURE = Path(__file__).parent / 'fixtures' / 'pi-compaction2-session.jsonl'   # a real Pi 1.2.0 session (sanitized)
+
+
+def deepseek_available():
+    counting = DEEPSEEK['counting']
+    return Path(counting['encoder']).exists() and Path(counting['tokenizer']).exists()
+
+
+@unittest.skipUnless(deepseek_available(), 'needs the pinned DeepSeek V4.1 encoder and tokenizer')
+class CappedCompaction(unittest.TestCase):
+    """The pinned Pi CLI compacting twice through the guard's overflow answers (tb_agents/test_pi_context_limit.py
+    test_real_pi_compacts_twice_then_finishes_in_the_third_window[overflow]; reasoning shortened): two
+    compactions (split turns), each after an error turn Pi dropped from its context (context_edit), then the final
+    window ended by the guard's stop."""
+
+    def setUp(self):
+        from synth.config import compaction_config
+        from tb_agents.pi_context_limit import (COMPACTION_SUMMARY_PREFIX, COMPACTION_SUMMARY_SUFFIX,
+                                                SUMMARY_SYSTEM_PREFIX, finish_notice_record)
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.record = compaction_config(True, 131072)
+        self.campaign = Campaign({'id': 'unit', 'root': self.tmp.name, 'teacher': DEEPSEEK,
+                                  'protocol': {**config_module.PROTOCOL_DEFAULTS},
+                                  'train': {'task_list': ['t'], 'mode': 'per_task'}})
+        self.serializer = serializer_for(DEEPSEEK)
+        self.entries = [json.loads(x) for x in FIXTURE.read_text().splitlines()]
+        self.compactions = [e for e in self.entries if e['type'] == 'compaction']
+        system = {'role': 'system', 'content': 'You are an expert coding assistant operating inside pi.'}
+        task = {'role': 'user', 'content': [{'type': 'text', 'text': 'Solve this mock task.'}]}
+        wrap = lambda c: {'role': 'user', 'content': [{'type': 'text', 'text': COMPACTION_SUMMARY_PREFIX + c['summary']   # noqa: E731
+                                                                         + COMPACTION_SUMMARY_SUFFIX}]}
+        summary_request = lambda: {'model': 'deepseek-v41-flash-1017', 'max_tokens': 13107, 'messages': [   # noqa: E731
+            {'role': 'system', 'content': SUMMARY_SYSTEM_PREFIX + ' ...'},
+            {'role': 'user', 'content': [{'type': 'text', 'text': '<conversation>\n[User]: Solve this mock task.'}]}]}
+        self.requests = [{'model': 'deepseek-v41-flash-1017', 'tools': TOOLS, 'messages': [system, task]},
+                         summary_request(),
+                         {'model': 'deepseek-v41-flash-1017', 'tools': TOOLS, 'messages': [system, wrap(self.compactions[0])]},
+                         summary_request(),
+                         {'model': 'deepseek-v41-flash-1017', 'tools': TOOLS, 'messages': [system, wrap(self.compactions[1])]}]
+        self.protocol = {'context_tokens': 131072, 'finish_notice': finish_notice_record(40000, 16384),
+                         'override': None, 'compaction': self.record}
+
+    def attempt(self, uid, protocol='default', interrupted=False, unfinished_summary=False):
+        folder = self.campaign.train / 'raw' / uid
+        sessions = folder / 'harbor' / 't__abc' / 'agent' / 'pi' / 'sessions'
+        sessions.mkdir(parents=True)
+        item = {'id': uid, 'kind': 'train', 'task': 't', 'attempt': 0}
+        if protocol is not None:
+            item['protocol'] = self.protocol if protocol == 'default' else protocol
+        (folder / 'attempt.json').write_text(json.dumps(item))
+        (folder / 'worker-result.json').write_text(json.dumps({'interrupted': interrupted}))
+        (sessions / 's.jsonl').write_text(FIXTURE.read_text())
+        log = WireLog(str(folder / 'harbor' / 'pi-cont16k' / 'wire.jsonl'))
+        for r in self.requests:
+            seq = log.request(json.dumps(r).encode(), 'b', '/v1/chat/completions')
+            log.end(seq, 200)
+        if unfinished_summary:   # the attempt was interrupted while Pi's summary streamed
+            seq = log.request(json.dumps(self.requests[1]).encode(), 'b', '/v1/chat/completions')
+            log.data(seq, b'data: {"id": "chatcmpl-x", "choices": [{"index": 0, "delta": {"content": "## Goal"}}]}\n\n')
+        log.close()
+        return folder
+
+    def test_three_windows_export_with_the_deepseek_encoder(self):
+        record = export.export_one(self.campaign, self.attempt('a'), self.serializer)
+        segments = record['segments']
+        self.assertEqual([s['window'] for s in segments], [1, 2, 3])
+        self.assertEqual([s['boundary'] for s in segments], ['start', 'compaction', 'compaction'])
+        self.assertTrue(all(s['tokens'] > 0 for s in segments))
+        self.assertEqual(record['tokens'], sum(s['tokens'] for s in segments))
+        by_id = {e['id']: e for e in self.entries if e.get('id')}
+        dropped = {e['targetId'] for e in self.entries if e['type'] == 'context_edit'}
+        for segment, compaction in zip(segments[1:], self.compactions):
+            head = segment['messages'][0]
+            self.assertEqual(head['source'], 'native_compaction_summary')
+            self.assertEqual(head['loss_weight'], 0)
+            self.assertIsInstance(head['message']['content'], str)      # the DeepSeek encoder rejects list content
+            self.assertTrue(head['message']['content'].endswith(compaction['summary'] + '\n</summary>'))
+            self.assertTrue(head['exact_wire_wrapper'])
+            self.assertEqual(segment['last_compaction']['id'], compaction['id'])
+            retained = segment['retained_event_ids']
+            self.assertEqual(retained[0], compaction['firstKeptEntryId'])   # from the window's own compaction
+            self.assertFalse(set(retained) & dropped)                        # Pi dropped those from its context
+            self.assertTrue(all(by_id[x]['type'] == 'message' for x in retained))
+            self.assertEqual(segment['effective_context_event_ids'], [compaction['id']] + retained)
+        # retained messages are earlier segments' (counted once), the window's own messages follow its summary
+        own = {m['event_id'] for s in segments for m in s['messages']}
+        self.assertTrue(all(x in own for s in segments[1:] for x in s['retained_event_ids']))
+        last = segments[-1]['messages'][-1]
+        self.assertEqual((last['stop_reason'], last['loss_weight']), ('stop', 0))   # the guard's stop, no loss
+
+    def test_compaction_defects_follow_the_attempts_protocol(self):
+        with self.assertRaisesRegex(ValueError, 'forbidden'):
+            export.export_one(self.campaign, self.attempt('none', {**self.protocol, 'compaction': None}), self.serializer)
+        self.assertTrue((self.campaign.ops / 'protocol-defect.json').exists())
+        (self.campaign.ops / 'protocol-defect.json').unlink()
+        with self.assertRaisesRegex(ValueError, '2 compactions > 1'):
+            export.export_one(self.campaign, self.attempt('one', {**self.protocol, 'compaction': {**self.record, 'max': 1}}),
+                              self.serializer)
+        (self.campaign.ops / 'protocol-defect.json').unlink()
+        with self.assertRaisesRegex(ValueError, 'forbidden'):   # frozen before per-attempt protocols: the campaign's
+            export.export_one(self.campaign, self.attempt('legacy', None), self.serializer)
+        self.campaign.protocol['compaction'] = self.record
+        export.export_one(self.campaign, self.attempt('legacy2', None), self.serializer)
+
+    def test_unfinished_summary_stream_is_not_an_aborted_agent_turn(self):
+        record = export.export_one(self.campaign, self.attempt('i', interrupted=True, unfinished_summary=True),
+                                   self.serializer)
+        self.assertEqual(record['aborted_wire_messages'], [])
+        self.assertEqual(len(record['segments']), 3)
+
+
 if __name__ == '__main__':
     unittest.main()

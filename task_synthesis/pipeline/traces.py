@@ -28,6 +28,7 @@ from pathlib import Path
 
 from synth import archive
 from synth.common import atomic, read
+from tbshared import runpack   # a finished round may be packed whole (#706)
 
 from ..common import ROOT
 from .campaign import CAMPAIGNS
@@ -236,6 +237,8 @@ async def run(a):
     out = TRACES / name
     out.mkdir(parents=True, exist_ok=True)
     manifest = json.loads((CAMPAIGNS / a.bundle / 'manifest.json').read_text())
+    for r in sorted({m['round'] for m in manifest.values() if not m.get('dir') and m.get('round')}):
+        runpack.refuse_packed(ROUNDS / r, 'task_synthesis.pipeline.traces (task_source reads the round\'s tasks/)')
     done = {}
     if (out / 'records.jsonl').exists():
         text = (out / 'records.jsonl').read_text()

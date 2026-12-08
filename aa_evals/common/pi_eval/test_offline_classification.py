@@ -583,6 +583,60 @@ class OfflineClassificationTests(unittest.TestCase):
                 self.events(error=error)
                 self.assertEqual(self.outcome(agent_internet=False)['infrastructure_reason'], expected)
 
+    def test_any_other_pi_api_error_end_is_infrastructure_and_retried(self):
+        # m5ds-e75 11-25: Pi gave up on '504 status code (no body)' (no body, so no 'gateway' text for the
+        # backend rule); the session was logged finished and scored as the model's failure
+        for error in ('504 status code (no body)', '429 Too Many Requests', 'JSONDecodeError', 'error'):
+            with self.subTest(error=error):
+                self.events(error=error)
+                out = self.outcome(agent_internet=False)   # online, this fixture's tool output is a proxy outage
+                self.assertTrue(out['infrastructure_failure'])
+                self.assertEqual(out['infrastructure_reason'], 'pi_error_ended')
+                self.assertEqual(out['pi_error'], error)
+        # the specific reasons keep their names
+        self.events(error='500 500 Internal Server Error')
+        self.assertEqual(self.outcome(agent_internet=False)['infrastructure_reason'], 'pi_backend_unreachable')
+        # a GDPval-style attempt (no verifier reward: grading pending) that ended on an error is retried too
+        self.result(reward=None)
+        self.events(error='504 status code (no body)')
+        self.assertEqual(self.outcome(agent_internet=False)['infrastructure_reason'], 'pi_error_ended')
+        run = self.root / 'error-ended'
+        for sub in ('queue/done', 'queue/retry', 'queue/claims', 'serve'):
+            (run / sub).mkdir(parents=True)
+        (run / 'queue/items.txt').write_text('fake 0\n')
+        state = q35.State(run)
+        with mock.patch.object(type(state), 'in_outage', return_value=False):
+            state.finish('fake__a0__r0', self.outcome(agent_internet=False))
+            self.assertTrue((run / 'queue/retry/fake__a0__r1.json').exists())
+            self.assertIsNone(state.logical()['fake', 0])   # unresolved until the same-seed retry ends
+
+    def test_history_caused_pi_errors_stay_model_outcomes(self):
+        # review of #622: deterministic errors the conversation causes would replay on every same-seed retry
+        for error in ('400 Prompt exceeds the context window', '400 status code (no body)', '413 Payload Too Large',
+                      '500: {"error":{"message":"Cannot render Pi context: unsupported content"}}'):
+            with self.subTest(error=error):
+                self.events(error=error)
+                out = self.outcome(agent_internet=False)
+                self.assertFalse(out['infrastructure_failure'])
+                self.assertEqual(out['pi_error'], error)
+        for error in ('408 Request Timeout', '429 status code (no body)'):   # transient: retried
+            with self.subTest(error=error):
+                self.events(error=error)
+                self.assertEqual(self.outcome(agent_internet=False)['infrastructure_reason'], 'pi_error_ended')
+
+    def test_normal_and_proxy_terminal_ends_stay_model_outcomes(self):
+        # the context-limit / response-budget proxies end a session with a normal terminal response (stopReason
+        # stop), and a 'length' stop is the model's own budget: neither is an API error
+        for stop in ('stop', 'length', 'toolUse'):
+            with self.subTest(stop=stop):
+                self.events()
+                ev = [json.loads(line) for line in self.session.read_text().splitlines()]
+                ev[-1]['message']['stopReason'] = stop
+                self.session.write_text('\n'.join(json.dumps(e) for e in ev) + '\n')
+                out = self.outcome(agent_internet=False)
+                self.assertFalse(out['infrastructure_failure'])
+                self.assertNotIn('pi_error', out)
+
     def test_evaluator_verifier_proxy_failure_still_retries(self):
         (self.trial / 'verifier/test-stdout.txt').write_text(PROXY)
         self.assertEqual(self.outcome(agent_internet=False)['infrastructure_reason'], 'proxy_outage')

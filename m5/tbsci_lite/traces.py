@@ -28,6 +28,7 @@ import time
 from pathlib import Path
 
 from aa_evals.common.pi_eval import control
+from tbshared import runpack   # finished chunk runs may be packed (#706); packed rounds are refused
 from .common import PY, ROOT, bad_nodes, durable_write, read_strict, frozen_checkout, requirements_excluding
 
 TRACES = ROOT / 'traces'
@@ -155,13 +156,13 @@ class RunHealth:
 
     def scan(self, run):
         d = Path(run) / 'queue' / 'done'
-        if not d.is_dir():
+        if not runpack.isdir(d):   # a packed (finished) run reads from its zip (#706)
             return
         seen = self.seen.setdefault(str(run), set())
-        for n in os.listdir(d):
+        for n in runpack.listdir(d):
             if n in seen:
                 continue
-            rec = read_json(d / n)
+            rec = runpack.read_json(d / n, None)
             if rec is None:
                 continue   # being written: read it next time
             seen.add(n)
@@ -184,7 +185,7 @@ class RunHealth:
         q = Path(run) / 'queue'
         latest = {}
         for sub in ('claims', 'done'):
-            for k in (os.listdir(q / sub) if (q / sub).is_dir() else []):
+            for k in (runpack.listdir(q / sub) if runpack.isdir(q / sub) else []):
                 base, _, r = k.removesuffix('.json').rpartition('__r')
                 task = base.split('__a')[0]
                 if task in cand:
@@ -192,7 +193,7 @@ class RunHealth:
                                        key=lambda x: x[1])
         out = []
         for task, (key, _) in latest.items():
-            rec = read_json(q / 'done' / f'{key}.json')
+            rec = runpack.read_json(q / 'done' / f'{key}.json', None)
             if rec and _true(rec.get('infrastructure_failure')) and rec.get('infrastructure_reason') in REQUEUE_REASONS:
                 out.append(task)
         return out
@@ -255,10 +256,11 @@ def unfinished_tasks(run):
 
 
 def run_counts(run):
-    """(items, done, claimed) of a pi_eval run from its queue directories."""
-    items = sum(1 for _ in open(run / 'queue' / 'items.txt')) if (run / 'queue' / 'items.txt').exists() else 0
-    done_keys = os.listdir(run / 'queue' / 'done') if (run / 'queue' / 'done').is_dir() else []
-    claim_keys = os.listdir(run / 'queue' / 'claims') if (run / 'queue' / 'claims').is_dir() else []
+    """(items, done, claimed) of a pi_eval run from its queue directories (a packed run's from its zip, #706)."""
+    q = run / 'queue'
+    items = sum(1 for _ in runpack.open_text(q / 'items.txt')) if runpack.exists(q / 'items.txt') else 0
+    done_keys = runpack.listdir(q / 'done') if runpack.isdir(q / 'done') else []
+    claim_keys = runpack.listdir(q / 'claims') if runpack.isdir(q / 'claims') else []
     # a retried attempt leaves a done file for each retry (<task>__a<k>__r<n>.json): count an item done only when
     # its latest retry is done, and claimed once per item; a stale r0 next to a running r1 is not done (v2a stopped
     # early when 21 retried r0s made one chunk's open count negative and cancelled the others' open attempts)
@@ -637,6 +639,8 @@ def main(argv=None):
     s = sp.add_parser('status')
     s.add_argument('--name', required=True)
     a = ap.parse_args(argv)
+    for r in a.rounds if a.op in ('run', 'submit') else []:   # Accepted reads loose work/ and tasks/
+        runpack.refuse_packed(ROOT / 'rounds' / r, 'm5.tbsci_lite.traces (it reads the rounds\' work/ and tasks/)')
     if a.op == 'run':
         drive(a)
     elif a.op == 'submit':

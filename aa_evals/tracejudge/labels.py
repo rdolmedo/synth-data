@@ -24,7 +24,6 @@ from __future__ import annotations
 import argparse
 import asyncio
 import copy
-import glob
 import json
 import random
 import re
@@ -32,6 +31,7 @@ import time
 from collections import Counter, defaultdict
 from pathlib import Path
 
+from aa_evals.common import runpack   # runs may be packed (#706)
 from aa_evals.tracejudge import digest as dg
 from aa_evals.tracejudge.core import build_row, needs_llm
 from aa_evals.tracejudge.layouts import open_run
@@ -56,8 +56,8 @@ def _jl(path):
 
 
 def _outcomes(run):
-    for f in sorted(glob.glob(f'{run}/attempts/*/outcome.json')):
-        yield Path(f).parent.name, json.load(open(f))
+    for f in runpack.glob(f'{run}/attempts/*/outcome.json'):
+        yield Path(f).parent.name, runpack.read_json(f)
 
 
 def build(out: str, seed: int = 0, scan: str | None = None):

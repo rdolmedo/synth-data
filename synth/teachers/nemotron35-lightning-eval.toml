@@ -83,7 +83,9 @@ serializer = "jinja"
 tokenizer = "{checkpoint}/tokenizer.json"
 chat_template = "{checkpoint}/chat_template.jinja"
 render_kwargs = { add_generation_prompt = false, enable_thinking = true }
-tokenize_crosscheck = "native"
+# vLLM 0.32's /tokenize reads the `reasoning` field and drops `reasoning_content` (12-04, live engine: native 41 vs 32,
+# reasoning_field 41 = 41), so the smoke's serializer cross-check needs the reasoning field. Counting only.
+tokenize_crosscheck = "reasoning_field"
 
 [serving_resources]
 # #378 (2026-11-14): sized from the job cgroup (task_synthesis/serve/reslog.py), RAM ~1.25x the non-reclaimable peak (rss + shmem + dirty; page cache is reclaimed, never held), CPUs = RAM/16 (free under max(CPUs, GB/16)); /data/aai/aa_evals/audits/server_shapes_20261114/report.md

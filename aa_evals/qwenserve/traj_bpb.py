@@ -15,17 +15,26 @@ GPU), on the model's own Pi traffic instead of an SFT val split:
   python traj_bpb.py score --docs docs.jsonl --model CKPT --out arm.json --name ARM [--engine-args JSON]
 """
 import argparse
-import glob
 import json
 import math
-import tarfile
+import sys
 import time
 from pathlib import Path
 
 
+def _runpack():
+    """aa_evals.common.runpack of this checkout, for build (score runs from a copy in node scratch, bpb_job.sh):
+    attempts of packed runs (#706) read from their _packed.zip."""
+    root = str(Path(__file__).resolve().parents[2])
+    if root not in sys.path:
+        sys.path.append(root)
+    from aa_evals.common import runpack
+    return runpack
+
+
 def last_request(tar_path):
     """(messages, tools) of the attempt's last forwarded request, or None."""
-    with tarfile.open(tar_path) as tf:
+    with _runpack().open_tar(tar_path) as tf:
         m = next((x for x in tf.getmembers() if x.name.endswith('pi-cont16k/wire-requests.jsonl')), None)
         if m is None:
             return None
@@ -44,7 +53,7 @@ def build(a):
     from transformers import AutoTokenizer
     tok = AutoTokenizer.from_pretrained(a.model)
     kwargs = json.loads(a.kwargs)
-    tars = sorted(t for r in a.runs for t in glob.glob(str(Path(r) / 'attempts' / '*' / 'trial.tar.gz')))
+    tars = sorted(t for r in a.runs for t in _runpack().glob(str(Path(r) / 'attempts' / '*' / 'trial.tar.gz')))
     n = 0
     with open(a.out, 'w') as f:
         for t in tars:

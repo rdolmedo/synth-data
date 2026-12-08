@@ -12,6 +12,9 @@
 
 Runs live in $AA_RUNS_ROOT/gdpval/<run_id>/ (default /data/aai/aa_evals/runs): config.json, attempts/<key>/
 (outcome.json, transcript.json.gz, deliverables/, render/), claims/, matches/<arm>.jsonl, items.jsonl, summary.json.
+A finished run may be packed (#706, tbshared/runpack.py; the sweeper, never the closematch LEADERBOARD runs): its
+attempts are then read through aa_evals.common.runpack (status, pool, closematch, the judge's renders), and the work /
+judge / score stages refuse it with the unpack command (--unpack restores it first).
 """
 from __future__ import annotations
 
@@ -27,7 +30,7 @@ import sys
 import time
 from pathlib import Path
 
-from aa_evals.common import jsonl, protocol
+from aa_evals.common import jsonl, protocol, runpack
 from aa_evals.gdpval import elo
 from aa_evals.gdpval import tasks as T
 from aa_evals.gdpval.network import POLICY as NETWORK_POLICY, require_offline
@@ -224,17 +227,17 @@ def attempt_state(run_dir, k):
     """'done' (ok, or infra out of tries), 'retry' (infra, tries left) or 'todo'."""
     d = run_dir / 'attempts' / k
     o = d / 'outcome.json'
-    if not o.exists():
+    if not runpack.exists(o):
         return 'todo'
     try:
-        rec = json.loads(o.read_text())
+        rec = json.loads(runpack.read_bytes(o))
     except ValueError:
         return 'todo'
     if rec.get('status') == 'ok':
-        return 'done' if (d / 'render' / 'manifest.json').exists() else 'render'
+        return 'done' if runpack.exists(d / 'render' / 'manifest.json') else 'render'
     if rec.get('harness') == 'pi':   # imported by pi/run.py collect: pi_eval already spent the retries
         return 'done'
-    tries = len(list(d.glob('outcome.infra*.json'))) + 1
+    tries = len(runpack.glob(str(d / 'outcome.infra*.json'))) + 1
     return 'retry' if tries < MAX_INFRA_TRIES else 'done'
 
 
@@ -611,9 +614,9 @@ def load_outcomes(run_dir, keys):
     out = {}
     for k in keys:
         p = run_dir / 'attempts' / k / 'outcome.json'
-        if p.exists() and attempt_state(run_dir, k) == 'done':
+        if runpack.exists(p) and attempt_state(run_dir, k) == 'done':
             try:
-                out[k] = json.loads(p.read_text())
+                out[k] = json.loads(runpack.read_bytes(p))
             except ValueError:
                 pass
     return out
@@ -621,7 +624,7 @@ def load_outcomes(run_dir, keys):
 
 def _render_failed(d: Path) -> bool:
     try:
-        return bool(json.loads((d / 'render' / 'manifest.json').read_text()).get('render_failed'))
+        return bool(json.loads(runpack.read_bytes(d / 'render' / 'manifest.json')).get('render_failed'))
     except (OSError, ValueError):
         return False
 
@@ -760,8 +763,8 @@ def status(a):
         s = attempt_state(run_dir, k)
         st[s] = st.get(s, 0) + 1
         p = run_dir / 'attempts' / k / 'outcome.json'
-        if p.exists():
-            e = json.loads(p.read_text()).get('end')
+        if runpack.exists(p):
+            e = json.loads(runpack.read_bytes(p)).get('end')
             ends[e] = ends.get(e, 0) + 1
     claims = len(list((run_dir / 'claims').iterdir())) if (run_dir / 'claims').exists() else 0
     m = {p.stem: len(read_jsonl(p)) for p in (run_dir / 'matches').glob('*.jsonl')}
@@ -801,9 +804,14 @@ def main(argv=None):
                     help='reviewed immutable generic-dependency manifest; required for the three explicit-stack tasks')
     ap.add_argument('--sif', default=None)
     ap.add_argument('--force', action='store_true')
+    ap.add_argument('--unpack', action='store_true', help='work / judge / score on a packed run (#706): restore it first')
     a = ap.parse_args(argv)
     if a.status:
         return status(a)
+    if a.run_id and a.stage in ('work', 'judge', 'score') and runpack.is_packed(RUNS / a.run_id):
+        if not a.unpack:   # never rewrite items.jsonl / summary.json / matches from a packed tree
+            raise SystemExit(str(runpack.PackedRunError(RUNS / a.run_id, f'--stage {a.stage}')) + ' (or pass --unpack)')
+        print(json.dumps(runpack.unpack(RUNS / a.run_id)), flush=True)
     if a.stage == 'prepare':
         return stage_prepare(a)
     if not a.run_id:

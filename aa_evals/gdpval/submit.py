@@ -55,7 +55,9 @@ def freeze():
                         ignore=shutil.ignore_patterns('__pycache__', '*.pyc', 'sandbox'))
     # single modules other packages import: common/protocol (summary block), hle/client (the trace judge's LLM client)
     # common/jsonl: run.py imports it at module level (#451 frozen-copy test: the copy without it could not start)
-    for sub, files in (('common', ('__init__.py', 'protocol.py', 'serving.py', 'jsonl.py')), ('hle', ('__init__.py', 'client.py'))):
+    # common/runpack: the run readers (judge, closematch, tracejudge) read packed runs through it (#706)
+    for sub, files in (('common', ('__init__.py', 'protocol.py', 'serving.py', 'jsonl.py', 'runpack.py')),
+                       ('hle', ('__init__.py', 'client.py'))):
         (tmp / 'aa_evals' / sub).mkdir()
         for f in files:
             shutil.copy2(REPO / 'aa_evals' / sub / f, tmp / 'aa_evals' / sub / f)

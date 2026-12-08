@@ -713,6 +713,15 @@ def test_argv_fields_last_flag_wins_and_switches():
     assert f['args.--override-generation-config'] == 'not json' and warn
 
 
+def test_kv_dtype_skip_layers_records_every_layer():
+    fields, _ = numerics.argv_fields(['vllm', 'serve', 'm', '--kv-cache-dtype-skip-layers', '3', '7', '11',
+                                      '--kv-cache-dtype', 'fp8'])
+    assert fields['args.--kv-cache-dtype-skip-layers'] == ['3', '7', '11']
+    assert fields['kv_cache_dtype'] == 'fp8'
+    single, _ = numerics.argv_fields(['--kv-cache-dtype-skip-layers=3'])
+    assert single['args.--kv-cache-dtype-skip-layers'] == ['3']
+
+
 def test_diff_rows_cover_models_in_several_pipelines():
     rec = {'pipelines': {
         'aa-serving': {'specs': {'a': {'weights.model': 'M', 'kv_cache_dtype': 'fp8', 'seed': '0'},

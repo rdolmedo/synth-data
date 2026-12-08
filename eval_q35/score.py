@@ -16,6 +16,8 @@ agent's env_clock.json: episodes ended at the context limit, 16,384-token output
   proxy clamped to the context window, output tokens, and serving decode throughput (vLLM metrics).
 serving_numerics: resolving attempts per effective serving-numerics hash (serve_numerics.py; "unrecorded" before
 2026-11-14), and attempts whose run changed serving while they ran.
+A run with serve/COMPLETE is then packed (#706): a job packs it once it is quiet (tbshared/runpack.py on_finish;
+config "runpack": {"auto": false} opts out). A packed run is never re-scored (its scores.json stays loose).
 """
 import json
 import random
@@ -28,6 +30,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from common import read  # noqa: E402
 from queue_state import State  # noqa: E402
 from rawpack import locate, raw_root  # noqa: E402
+from shared import runpack  # noqa: E402
 
 CONTINUE = 'Thinking exceeded the maximum thinking budget, please continue.'
 
@@ -115,6 +118,7 @@ def throughput(run, since=0.0):
 
 def score(run):
     run = Path(run)
+    runpack.refuse_packed(run, 'scoring (scores.json)')   # its queue/ and attempts/ are in _packed.zip
     state = State(run)
     config = read(run / 'config.json', {})
     logical = state.logical()
@@ -206,6 +210,8 @@ def main():
         s = score(run)
         brief = {k: v for k, v in s.items() if k not in ('per_attempt_records', 'per_task')}
         print(json.dumps(brief, indent=2))
+        if (Path(run) / 'serve' / 'COMPLETE').exists():   # finished (admission.py): pack it once quiet (#706)
+            print(json.dumps(runpack.on_finish(run)), flush=True)
 
 
 if __name__ == '__main__':

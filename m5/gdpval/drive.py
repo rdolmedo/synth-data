@@ -16,6 +16,7 @@ import time
 from pathlib import Path
 
 from m5.gdpval import traces as TR
+from tbshared import runpack   # finished runs may be packed (#706)
 
 ALLOC = Path('/opt/aai/m5-coord/alloc.json')
 SERVING = Path('/data/aai/tbench/tasksynth/serving')
@@ -38,15 +39,17 @@ def healthy(engine: str) -> bool:
 
 
 def run_state(run: Path) -> dict:
-    """items, done (physical non-infra done records counted once per task), claims in flight."""
+    """items, done (physical non-infra done records counted once per task), claims in flight. A packed run (finished,
+    #706) reads from its zip and has no claim in flight."""
     q = run / 'queue'
     try:
-        items = [x for x in (q / 'items.txt').read_text().split('\n') if x]
+        items = [x for x in runpack.read_text(q / 'items.txt').split('\n') if x]
     except OSError:
         return {'items': 0, 'resolved': 0, 'active': 0}
-    done = {p.name.split('__')[0] for p in (q / 'done').glob('*.json')} if (q / 'done').exists() else set()
+    dn = [Path(p) for p in runpack.glob(str(q / 'done' / '*.json'))]
+    done = {p.name.split('__')[0] for p in dn}
     claims = {p.name for p in (q / 'claims').glob('*')} if (q / 'claims').exists() else set()
-    donek = {p.stem for p in (q / 'done').glob('*.json')} if (q / 'done').exists() else set()
+    donek = {p.stem for p in dn}
     return {'items': len(items), 'resolved': len(done), 'active': len(claims - donek)}
 
 

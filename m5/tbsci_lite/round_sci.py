@@ -29,6 +29,7 @@ from task_synthesis.pipeline import package as K
 from task_synthesis.pipeline import prompts as TP
 from task_synthesis.pipeline import round as R
 from task_synthesis.pipeline import specs as TS
+from tbshared import runpack   # finished rounds may be packed whole (#706)
 
 from . import prompts as P
 from . import specs as S
@@ -312,6 +313,7 @@ def patch(jobs=1):
 def submit(a):
     """CPU job(s) running `python -m m5.tbsci_lite.round_sci run <a's options>` from frozen checkouts."""
     d = R.ROUNDS / a.round
+    runpack.refuse_packed(d, 'm5.tbsci_lite.round_sci submit (its job writes into the round)')   # specs.jsonl is loose
     if not (d / 'specs.jsonl').exists():
         raise SystemExit(f'{d}/specs.jsonl missing: write it with m5.tbsci_lite.plan first')
     code = frozen_checkout()

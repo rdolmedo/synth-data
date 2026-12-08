@@ -27,6 +27,18 @@ import sys
 ROUNDS = Path('/data/aai/tbench/tasksynth/rounds')
 
 
+def _runpack():
+    """tbshared/runpack.py of this file's checkout, loaded by path: PYTHONPATH starts with the round's frozen checkout,
+    whose tbshared/ may predate it (#706)."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(
+        'oneshot_corpus_runpack', Path(__file__).resolve().parents[2] / 'tbshared' / 'runpack.py')
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
 def read(path):
     try:
         return json.loads(Path(path).read_text())
@@ -87,6 +99,7 @@ def main():
     rd = ROUNDS / a.round
     if (rd / 'packed' / 'index.json').exists():   # reads replies by path; unpack the specs first (roundpack, #245)
         raise SystemExit(f'{rd} is packed (roundpack): this tool reads loose work/ directories only')
+    _runpack().refuse_packed(rd, 'oneshot_corpus (it reads loose work/ directories only)')   # packed whole (#706)
     cfg = read(rd / 'config.json')
     code = Path(task_synthesis.__file__).resolve().parents[1]
     if Path(cfg['code']).resolve() != code:

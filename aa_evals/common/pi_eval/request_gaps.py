@@ -31,6 +31,7 @@ import time
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
+from aa_evals.common import runpack   # attempts of packed runs (#706) read from their _packed.zip
 from tb_agents.hung import FLOOR_SEC, P99_MULT, threshold  # noqa: F401  (the rule lives with the watchdog)
 
 GATE_SLACK_SEC = 5.0  # a stretch at most this much longer than the attempt's gate waits can be one (request set-up)
@@ -80,7 +81,7 @@ def attempt(path: str) -> dict | None:
     """{'key', 'gaps', 'tail', 'n_requests'} of one attempt archive, or None when it has no agent requests."""
     started, ended, agent_end, clock, events, accounting_error, guard = {}, {}, None, {}, [], None, []
     try:
-        with tarfile.open(path, 'r:gz') as tf:
+        with runpack.open(path) as raw, tarfile.open(fileobj=raw, mode='r:gz') as tf:
             for m in tf:
                 name = m.name
                 if name.endswith('/agent/env_clock.json'):
@@ -203,7 +204,7 @@ def measure(runs: list[Path], jobs: int = 8) -> dict:
     for run in runs:
         cfg = json.loads((run / 'config.json').read_text())
         suite = cfg.get('benchmark') or run.parent.name
-        paths = sorted(str(p) for p in (run / 'attempts').glob('*/trial.tar.gz'))
+        paths = runpack.attempt_files(run)
         with ProcessPoolExecutor(jobs) as ex:
             for rec in ex.map(attempt, paths, chunksize=4):
                 if rec is not None:

@@ -18,6 +18,8 @@ import re
 import statistics
 from pathlib import Path
 
+from tbshared import runpack   # finished rounds may be packed whole (#706)
+
 from .common import ROOT
 
 CLOSING_RE = re.compile(r'\n*You have \d+ seconds to complete this task\..*$', re.S)
@@ -38,6 +40,7 @@ def summary(xs):
 
 def load_round(r):
     d = ROOT / 'rounds' / r
+    runpack.refuse_packed(d, 'm5.tbsci_lite.report (it reads work/ and tasks/)')
     specs = [json.loads(l) for l in (d / 'specs.jsonl').read_text().splitlines()]
     recs = {}
     for s in specs:

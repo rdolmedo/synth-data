@@ -45,6 +45,10 @@ import zlib
 
 from synth import archive
 from synth.common import atomic, read
+try:   # a whole round packed by tbshared/runpack.py (#706, the 12-01 /data cleanup): RoundFiles refuses it
+    from tbshared import runpack
+except ImportError:   # an older frozen checkout's tbshared/
+    runpack = None
 
 from ..common import ROOT
 
@@ -85,6 +89,8 @@ class RoundFiles:
 
     def __init__(self, rd):
         self.rd = round_dir(rd)
+        if runpack is not None:   # its work/, tasks/ and packed/ are inside _packed.zip: reads would come back empty
+            runpack.refuse_packed(self.rd, 'reading a task-synthesis round (roundpack.RoundFiles)')
         self._index = None
         self._zips, self._names = {}, {}
 

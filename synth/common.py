@@ -27,9 +27,12 @@ def swap_path(text, old, new):
 
 
 def atomic(path, value, retries=8):
+    atomic_text(path, json.dumps(value, indent=2, ensure_ascii=False) + '\n', retries)
+
+
+def atomic_text(path, encoded, retries=8):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    encoded = json.dumps(value, indent=2, ensure_ascii=False) + '\n'
     for attempt in range(retries):
         # A fresh name per attempt is a fresh Lustre object, so a retry is not
         # pinned to the storage target that just failed.

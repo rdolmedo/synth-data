@@ -63,7 +63,10 @@ class SafetyNet(unittest.TestCase):
                           cpus=0, memory_gib=0, checkpoint='', dry_run=False, exclude_nodes='', bypass_lxcfs=False,
                           pipeline=pipeline, fill=fill)
             a.name = 'n'
-            st.submit(a)
+            # shapes only: the SFT-student specs refuse their default (base) checkpoint by design (SftStudentVariants)
+            with mock.patch.object(st, 'check_checkpoint', return_value=None) if teacher in st.SFT_STUDENT_VARIANTS \
+                    else mock.patch.object(st, 'ROOT', st.ROOT):
+                st.submit(a)
             if job is not None:
                 job.update(json.loads((Path(d) / 'n' / 'job.json').read_text()))
             if fills is not None:
@@ -88,6 +91,8 @@ class Shapes(unittest.TestCase):
     EXPECTED = {
         ('qwen38-27b-eval-fast', 1): (15, 240), ('qwen38-27b-eval-fast-text', 2): (26, 420),
         ('qwen36-35b-a3b-eval', 1): (15, 240), ('qwen36-35b-a3b-eval-text', 1): (13, 210),
+        ('sft-qwen36-35b-a3b-eval-text', 1): (13, 210), ('sft-qwen38-27b-eval-fast-text', 1): (13, 210),   # = their bases
+        ('sft-nemotron35-lightning-eval', 1): (10, 168),
         ('nemotron35-lightning-eval', 1): (10, 168),
         ('gemma4-26b-a4b-it-eval-b200', 1): (6, 64), ('gemma4-26b-a4b-it-eval-b200-text', 1): (6, 64),
         ('qwen35-4b-eval', 1): (6, 64), ('qwen35-4b-eval-text', 1): (6, 64),
@@ -408,5 +413,152 @@ class TierSizing(unittest.TestCase):
                          (st.memory_gib(t, 'snowball-eval', 1, 'aa-serving'), {'spec': 0.0, 'spec_gpus': 1, 'job': 0.0}))
 
 
+
+class SftStudentVariants(unittest.TestCase):
+    """SFT-student specs = their base spec except: slug, served name (+ client_model), model / revision / quantization
+    labels, [checkpoint_checks], and (Qwen) sampling without the vendor presets."""
+    PRESETS = ('top_k', 'min_p', 'presence_penalty', 'repetition_penalty')
+    LABELS = ('slug', 'served_name', 'model', 'revision', 'quantization', 'checkpoint', 'checkpoint_checks', 'serving', 'request')
+
+    def test_only_labels_and_sampling_differ(self):
+        for slug, base in st.SFT_STUDENT_VARIANTS.items():
+            with self.subTest(slug=slug):
+                ck = {'checkpoint': '/x/export'}   # {checkpoint} expands everywhere: compare both at one checkpoint
+                a, b = st.load_teacher(slug, ck), st.load_teacher(base, ck)
+                self.assertEqual(st.PROFILES[slug], st.PROFILES[base])
+                self.assertNotEqual(a['served_name'], b['served_name'])
+                self.assertEqual(a['request']['client_model'], 'hosted_vllm/' + a['served_name'])
+                self.assertEqual({k: v for k, v in a.items() if k not in self.LABELS},
+                                 {k: v for k, v in b.items() if k not in self.LABELS})
+                self.assertEqual({k: v for k, v in a['serving'].items() if k != 'args'},
+                                 {k: v for k, v in b['serving'].items() if k != 'args'})
+                gen = lambda t: next(x for i, x in enumerate(t['serving']['args']) if t['serving']['args'][i - 1] == '--override-generation-config')
+                self.assertEqual([x for x in a['serving']['args'] if x != gen(a)], [x for x in b['serving']['args'] if x != gen(b)])
+                ga = json.loads(gen(a).replace('{{', '{').replace('}}', '}').replace('{max_output_tokens}', '0'))
+                gb = json.loads(gen(b).replace('{{', '{').replace('}}', '}').replace('{max_output_tokens}', '0'))
+                self.assertEqual((ga['temperature'], ga['top_p']), (1.0, 0.95))
+                self.assertFalse(set(self.PRESETS) & set(ga))
+                self.assertEqual(ga, {k: v for k, v in gb.items() if k not in self.PRESETS})
+                oa, ob = a['request']['overrides'], b['request']['overrides']
+                self.assertEqual((oa['temperature'], oa['top_p']), (1.0, 0.95))
+                self.assertEqual(oa, {k: v for k, v in ob.items() if k not in self.PRESETS})
+                self.assertEqual({k: v for k, v in a['request'].items() if k not in ('overrides', 'client_model')},
+                                 {k: v for k, v in b['request'].items() if k not in ('overrides', 'client_model')})
+
+    def test_base_and_default_checkpoints_are_refused(self):
+        """[checkpoint_checks] pins the training template: the base model's checkpoint (its own template) fails the check,
+        and so does the spec's placeholder default (no checkpoint without --checkpoint)."""
+        for slug, base in st.SFT_STUDENT_VARIANTS.items():
+            with self.subTest(slug=slug):
+                t = st.load_teacher(slug)
+                self.assertTrue(t['checkpoint_checks']['architectures'] and t['checkpoint_checks']['chat_template_sha256'])
+                with self.assertRaises(SystemExit):
+                    st.check_checkpoint(t)
+                b = st.load_teacher(base)
+                if Path(b['checkpoint'], 'chat_template.jinja').exists():   # base weights on this machine
+                    with self.assertRaises(SystemExit):
+                        st.check_checkpoint({**t, 'checkpoint': b['checkpoint']})
+
+
+class RamCap(unittest.TestCase):
+    """User rule 2026-11-28: a B200 job requests at most its GPUs' share of a 3,022 GiB node (4 GPUs: 1,511 GiB)."""
+
+    def submit(self, gpus, tunables='', memory_gib=0, allow=False, cuda_cap=''):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(st, 'ROOT', Path(d)), \
+                mock.patch.object(st, 'frozen_checkout', return_value=Path('/code')), \
+                mock.patch.object(st, 'check_checkpoint', return_value=None), \
+                mock.patch.object(st.subprocess, 'run', return_value=mock.Mock(stdout='submitted to cluster 7.\n')):
+            a = mock.Mock(teacher='sft-mochi-eval', gpus=gpus, force=False, tunables=tunables, protocol='',
+                          cuda_cap=cuda_cap, hours=1, bid=61, cpus=0, memory_gib=memory_gib, checkpoint='',
+                          dry_run=False, exclude_nodes='', bypass_lxcfs=False, pipeline='aa-serving', fill=None,
+                          allow_shape=allow)
+            a.name = 'n'
+            try:
+                st.submit(a)
+            except SystemExit as e:
+                return e.code, None, (Path(d) / 'n').exists()
+            sub = (Path(d) / 'n' / 'job.sub').read_text()
+            req = next(ln for ln in sub.splitlines() if ln.startswith('request_memory'))
+            return 0, req, json.loads((Path(d) / 'n' / 'job.json').read_text())['shape_check']['ram_cap_gib']
+
+    def test_cap_is_the_gpus_share_of_a_b200_node(self):
+        self.assertEqual([st.ram_cap_gib(g, '10.0') for g in (1, 4, 8)], [377.75, 1511, 3022])
+        self.assertIsNone(st.ram_cap_gib(4, '9.0'))   # other GPU classes are not capped here
+        self.assertEqual(st.ram_cap_gib(4, '10'), 1511)  # --cuda-cap 10 is the same class
+
+    def test_recipe_tier_is_under_the_cap_and_unchanged(self):
+        recipe = (st.TS_ROOT_CODE / 'mochi_serve' / 'recipes' / 'eval_nvfp4_4gpu.json').read_text()
+        code, req, cap = self.submit(4, tunables=recipe)
+        base = 960 * 1024
+        self.assertEqual((code, cap), (0, 1511))
+        self.assertEqual(req, f'request_memory = {base} + {int(base * st.MEMORY_STEP)} * {st.MEMORY_HOLDS}')
+
+    def test_a_derived_need_over_the_cap_is_cut_to_it_with_a_warning(self):
+        # 4 x 400 GiB tier: 512 + (400 - 48) x 4 = 1,920 GiB > 1,511
+        with mock.patch('sys.stderr') as err:
+            code, req, _ = self.submit(4, tunables='{"kv_offloading_size": 400}')
+        self.assertEqual((code, req), (0, f'request_memory = {1511 * 1024} + 0 * {st.MEMORY_HOLDS}'))
+        self.assertIn('derived RAM need', ''.join(str(c) for c in err.write.call_args_list))
+
+    def test_memory_net_growth_stops_at_the_cap(self):
+        # 512 + (250 - 48) x 4 = 1,320 GiB: two memory holds may add only (1,511 - 1,320) / 2 GiB each
+        code, req, _ = self.submit(4, tunables='{"kv_offloading_size": 250}')
+        base, cap = 1320 * 1024, 1511 * 1024
+        self.assertEqual(code, 0)
+        self.assertEqual(req, f'request_memory = {base} + {(cap - base) // st.holds.MEMORY_RELEASES} * {st.MEMORY_HOLDS}')
+
+    def test_an_explicit_request_over_the_cap_is_cut_to_it(self):
+        with mock.patch('sys.stderr') as err:
+            code, req, _ = self.submit(4, memory_gib=2000, allow=True)
+        self.assertEqual((code, req), (0, f'request_memory = {1511 * 1024} + 0 * {st.MEMORY_HOLDS}'))
+        self.assertIn('WARNING', ''.join(str(c) for c in err.write.call_args_list))
+
+    def test_cap_request_memory_literals_and_nets(self):
+        self.assertEqual(st.cap_request_memory('request_memory = 4000000\n', 1511), f'request_memory = {1511 * 1024}\n')
+        self.assertEqual(st.cap_request_memory('request_memory = 1000\n', 1511), 'request_memory = 1000\n')
+        self.assertEqual(st.cap_request_memory('request_memory = 1000 + 250 * X\n', None), 'request_memory = 1000 + 250 * X\n')
+
+
+
+class PinnedSpeculationAtSubmit(unittest.TestCase):
+    """A spec that pins its speculative methods (marin-mochi-sft-eval: lookup only) refuses a draft at submit, before
+    anything is written or queued, not when the engine starts in the job."""
+
+    def submit(self, tunables):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(st, 'ROOT', Path(d)), \
+                mock.patch.object(st, 'frozen_checkout', return_value=Path('/code')), \
+                mock.patch.object(st, 'check_checkpoint', return_value=None), \
+                mock.patch.object(st.subprocess, 'run', return_value=mock.Mock(stdout='submitted to cluster 7.\n')):
+            a = mock.Mock(teacher='marin-mochi-sft-eval', gpus=4, force=False, tunables=tunables, protocol='',
+                          cuda_cap='', hours=1, bid=68, cpus=0, memory_gib=0, checkpoint='', dry_run=False,
+                          exclude_nodes='', bypass_lxcfs=False, pipeline='aa-serving', fill=None, allow_shape=False)
+            a.name = 'n'
+            try:
+                st.submit(a)
+            except SystemExit as e:
+                return str(e.code), (Path(d) / 'n').exists()
+            return 0, (Path(d) / 'n' / 'job.sub').exists()
+
+    def recipe(self, *names):
+        root = st.TS_ROOT_CODE / 'mochi_serve' / 'recipes'
+        merged = {}
+        for name in names:
+            merged.update(json.loads((root / name).read_text()))
+        return json.dumps(merged)
+
+    def test_lookup_recipe_submits(self):
+        self.assertEqual(self.submit(self.recipe('eval_nvfp4_4gpu.json', 'lookup_k3.json')), (0, True))
+
+    def test_draft_recipes_are_refused_before_anything_is_written(self):
+        for tunables in (self.recipe('eval_nvfp4_4gpu_mtp.json'),
+                         json.dumps({'extra_args': ['-sc', '{"method": "mtp", "num_speculative_tokens": 3}']})):
+            with self.subTest(tunables=tunables[:40]):
+                code, written = self.submit(tunables)
+                self.assertIn('allows only speculative methods', code)
+                self.assertFalse(written)
+
+
 if __name__ == '__main__':
     unittest.main()
+
+

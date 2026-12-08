@@ -281,5 +281,104 @@ class PiCont16kRecord(unittest.TestCase):
                                              'finish_notice': {'warn_at': 40000, 'reserve': 16384, 'sticky': True}})
 
 
+
+class CappedCompaction(unittest.TestCase):
+    """#708: sample 2 of the DeepSWE-style synthesis, Pi compacting at most twice (tb_agents.pi_context_limit
+    COMPACTION_POLICY). The default stays compaction off with the v4 notice."""
+
+    def test_values(self):
+        from synth.config import COMPACTION_DEFAULT, compaction_config
+        record = compaction_config(True, 131072)
+        self.assertEqual({k: record[k] for k in COMPACTION_DEFAULT}, COMPACTION_DEFAULT)
+        self.assertEqual(record['final_notice'], 'This is your final compaction, please finish now')
+        self.assertEqual((record['max'], record['reserve_tokens'], record['keep_recent_tokens'],
+                          record['summary_max_tokens']), (2, 16384, 20000, 16384))
+        self.assertEqual(record['policy'], G.COMPACTION_POLICY)
+        self.assertEqual(compaction_config(record, 131072), record, 'a frozen record passes through')
+        self.assertEqual(compaction_config({'max': 3}, 131072)['max'], 3)
+        for off in (False, None, 'off', 'none'):
+            self.assertIs(compaction_config(off), False)
+        for bad in ({'max': 0}, {'reserve_tokens': 100}, {'summary_max_tokens': 20000}, {'turns': 1}, {'max': '2'},
+                    {'final_notice': ''}, 'sometimes', {**record, 'final_notice_sha256': 'x'}):
+            with self.assertRaises(ValueError, msg=bad):
+                compaction_config(bad, 131072)
+        with self.assertRaisesRegex(ValueError, 'room'):
+            compaction_config({'reserve_tokens': 16384, 'keep_recent_tokens': 20000}, 49152)   # needs > 52,768
+        self.assertEqual(compaction_config(True, 65536)['max'], 2)
+
+    def test_capped_smoke_window_needs_room(self):
+        from synth.prepare import check_smokes
+        with tempfile.TemporaryDirectory() as d:
+            for window, ok in ((32768, False), (65536, True)):
+                c = Campaign(build(toml(d, f'[protocol]\ncompaction = true\n[smoke]\nattempts = [{{ task = "t", '
+                                           f'kind = "train", cap = 128, context_window = {window} }}]\n')))
+                if ok:
+                    check_smokes(c)   # (the stream campaign's smoke task waits for its chunk)
+                else:
+                    with self.assertRaisesRegex(SystemExit, 'no room'):
+                        check_smokes(c)
+            check_smokes(Campaign(build(toml(d, '[smoke]\nattempts = [{ task = "t", kind = "train", cap = 128, '
+                                                'context_window = 32768 }]\n'))))   # no compaction: unchanged
+
+    def test_default_campaign_is_unchanged(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = build(toml(d))['protocol']
+            env = attempt_env(campaign(d, p), item(), {'PI_CONTEXT_POLICY': 'compact_capped', 'PI_MAX_COMPACTIONS': '9'})
+        self.assertIs(p['compaction'], False)
+        self.assertNotIn('compaction', effective_protocol(p, 't'))
+        self.assertFalse({'PI_CONTEXT_POLICY', 'PI_MAX_COMPACTIONS', 'PI_FINAL_COMPACTION_TEXT'} & set(env),
+                         'nothing from the worker environment turns compaction on')
+        self.assertIsNone(G.compaction_settings(env))
+        self.assertEqual(G.finish_settings(env), (40000, 16384))
+
+    def test_campaign_and_source_override(self):
+        with tempfile.TemporaryDirectory() as d:
+            whole = build(toml(d, '[protocol.compaction]\nmax = 2\n'))['protocol']
+            per = build(toml(d, '[[protocol.overrides]]\ntasks = ["swe-*"]\ncompaction = true\n'))['protocol']
+            c = campaign(d, per)
+            env = attempt_env(c, item('swe-1'), {})
+            plain = attempt_env(c, item('tb-1'), {})
+        self.assertEqual(whole['compaction']['max'], 2)
+        self.assertEqual(effective_protocol(whole, 'any')['compaction'], whole['compaction'])
+        self.assertEqual(effective_protocol(per, 'swe-1')['compaction']['policy'], G.COMPACTION_POLICY)
+        self.assertEqual(effective_protocol(per, 'tb-1'), {'context_tokens': 131072, 'finish_notice': V4,
+                                                           'override': None})
+        self.assertEqual((env['PI_CONTEXT_POLICY'], env['PI_MAX_COMPACTIONS'], env['PI_COMPACTION_RESERVE'],
+                          env['PI_COMPACTION_KEEP_RECENT'], env['PI_SUMMARY_MAX_TOKENS']),
+                         ('compact_capped', '2', '16384', '20000', '16384'))
+        self.assertEqual(env['PI_FINAL_COMPACTION_TEXT'], 'This is your final compaction, please finish now')
+        self.assertEqual(G.compaction_settings(env), {'max': 2, 'final_text': G.FINAL_COMPACTION_TEXT,
+                                                      'reserve_tokens': 16384, 'keep_recent_tokens': 20000,
+                                                      'summary_max_tokens': 16384})
+        self.assertEqual(G.finish_settings(env), (40000, 16384), 'the final window keeps the v4 notice')
+        self.assertTrue(G.finish_sticky(env))
+        self.assertNotIn('PI_CONTEXT_POLICY', plain)
+        from gen.pi_cont16k import guard_policy
+        record = guard_policy(env)
+        self.assertEqual(record['context_policy'], G.STICKY_POLICY)
+        self.assertEqual((record['compaction']['policy'], record['compaction']['max']), (G.COMPACTION_POLICY, 2))
+        self.assertNotIn('compaction', guard_policy(plain))
+
+    def test_override_rejects_bad_compaction(self):
+        with self.assertRaises(ValueError):
+            check_protocol({**PROTOCOL_DEFAULTS, 'overrides': [{'tasks': ['a'], 'compaction': {'max': -1}}]})
+        with self.assertRaisesRegex(ValueError, 'room'):
+            check_protocol({**PROTOCOL_DEFAULTS, 'finish_notice': 'off', 'overrides': [
+                {'tasks': ['a'], 'context_tokens': 30000, 'compaction': True}]})
+
+    def test_lost_map_of_a_capped_attempt_is_unusable(self):
+        with tempfile.TemporaryDirectory() as d:   # finish notice off, compaction on: the guard creates the map too
+            raw = ArchiveFinishNotices.attempt(self, d, None, {'finish_notice': None, 'compaction': {'max': 2}})
+            self.assertEqual(ArchiveFinishNotices.line(self, raw)['finish_notices'], [archive.MISSING_NOTICE_MAP])
+
+    def test_archive_ships_the_window_tagged_notice_map(self):
+        line = {'policy': G.COMPACTION_POLICY, 'notice': 'final_compaction', 'index': 1, 'role': 'user',
+                'base_sha256': 'h', 'text': G.FINAL_COMPACTION_TEXT, 'appended': False, 'window': 3, 'compactions': 2}
+        with tempfile.TemporaryDirectory() as d:
+            raw = ArchiveFinishNotices.attempt(self, d, json.dumps(line) + '\n',
+                                               {'finish_notice': V4, 'compaction': {'max': 2}})
+            self.assertEqual(ArchiveFinishNotices.line(self, raw)['finish_notices'], [line])
+
+
 if __name__ == '__main__':
     unittest.main()

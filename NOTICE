@@ -15,8 +15,10 @@ Third-party code and text included
   Analysis' published methodology (https://artificialanalysis.ai/methodology), to reproduce their protocol.
 - aa_evals/gdppdf/judge.py  judge prompt from the GDP.pdf harness (https://github.com/surge-ai/gdp-pdf), to
   reproduce its grading.
-- m5/automationbench/ (synth-data)  uses schema code of AutomationBench (https://github.com/zapier/AutomationBench), MIT License,
-  Copyright (c) 2026 Zapier, Inc.; generated problems may contain derived schema text.
+- task_synthesis/paperbench/code_dev_instructions.txt (synth-data)  PaperBench's Code-Dev agent instructions
+  (https://github.com/openai/frontier-evals). MIT License.
+- m5/imobench/answer_grader_prompt.txt (synth-data)  AnswerAutoGrader prompt of the IMO-Bench paper
+  (https://github.com/google-deepmind/superhuman).
 - tb_agents/pi_continuation.py  short patch snippets against the Pi coding agent's CLI
   (npm @earendil-works/pi-coding-agent), MIT License.
 - synth/vllm_plugins/  runtime plugins for vLLM (Apache License 2.0); no vLLM source is copied.

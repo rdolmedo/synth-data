@@ -7,6 +7,8 @@ from pathlib import Path
 import hashlib
 import json
 
+from aa_evals.common import runpack   # the attempt may sit in a packed run (#706)
+
 KIND = 'reshard-a1-native-grading-replay-v4'
 KEY = 'reshard-c4-data__a1__r0'
 APPROVED = {
@@ -18,10 +20,10 @@ APPROVED = {
 
 def sha(path):
     path = Path(path)
-    if path.is_symlink() or not path.is_file():
+    if runpack.islink(path) or not runpack.isfile(path):
         raise ValueError('grading replay proof must be a regular file')
     h = hashlib.sha256()
-    with path.open('rb') as stream:
+    with runpack.open(path) as stream:
         for block in iter(lambda: stream.read(4 << 20), b''):
             h.update(block)
     return h.hexdigest()
@@ -37,7 +39,7 @@ def unique(pairs):
 
 
 def read(path):
-    return json.loads(Path(path).read_text(), object_pairs_hook=unique)
+    return json.loads(runpack.read_text(path), object_pairs_hook=unique)
 
 
 def digest(value):
@@ -152,7 +154,7 @@ def validate(run_dir, key, certificate, outcome):
     if (type(reward) not in (int, float) or reward not in (0, 1)
             or reward != int(tests[0]['status'] == 'passed')
             or sha(reward_file) != receipt['reward_file']['sha256']
-            or reward_file.read_text().strip() != str(int(reward))):
+            or runpack.read_text(reward_file).strip() != str(int(reward))):
         raise ValueError('native verifier binary reward mismatch')
     if outcome.get('grading_replay') and (outcome.get('score') != reward or outcome.get('reward') != reward):
         raise ValueError('derived score differs from validated native replay')
@@ -166,7 +168,7 @@ def validate(run_dir, key, certificate, outcome):
 
 def trace_evidence(run_dir, key, outcome):
     path = Path(run_dir) / 'attempts' / key / 'grading-replay-review.json'
-    if not path.exists() and not path.is_symlink() and 'grading_replay' not in outcome:
+    if not runpack.exists(path) and not runpack.islink(path) and 'grading_replay' not in outcome:
         return {}
     try:
         evidence = validate(run_dir, key, path, outcome)

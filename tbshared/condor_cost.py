@@ -78,9 +78,10 @@ _MEM_LITERAL = re.compile(r'^([ \t]*request_memory[ \t]*=[ \t]*)(\d+(?:\.\d+)?)[
 # nodes CPU jobs exclude (/data I/O faults, Lustre evictions, slow nodes): the union of aa-evals' (harbor_mswea
 # EXCLUDE_NODES) and eval_q35's (submit.BAD_NODES) lists on 2026-11-14; the watcher too. A pipeline may exclude more.
 # + gpu103 (2026-11-15): EIO on /data file creates killed two eval jobs within 25 min (m5l Omniscience, SciCode)
+# + cpu407 (2026-11-28: silently corrupts Mochi serving outputs; a previously passing frozen build garbled on its GPUs)
 # + cpu305 (GPU4 fails cuInit, 11-11 and 11-15; was serve_teacher's own extra list) and cpu201 (bad at the 11-15 re-check):
 #   in the live file since 2026-11-19 (coordinator), recorded here so the list has one source
-BAD_NODES = ('cpu102', 'cpu201', 'cpu203', 'cpu205', 'cpu207', 'cpu208', 'cpu305', 'gpu103', 'gpu106', 'gpu110', 'gpu123', 'gpu132', 'gpu143',
+BAD_NODES = ('cpu102', 'cpu201', 'cpu203', 'cpu205', 'cpu207', 'cpu208', 'cpu305', 'cpu407', 'gpu103', 'gpu106', 'gpu110', 'gpu123', 'gpu132', 'gpu143',
              'gpu166', 'gpu172')
 # Live additions every process sees at its next submission, frozen copies included (node names, one or more per line,
 # separated by spaces or commas, '#' comments; $TBSHARED_BAD_NODES_FILE names another file; the directory may need

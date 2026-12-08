@@ -41,10 +41,12 @@ from pathlib import Path
 from . import admission as kv_admission
 from . import archive
 from . import autoscale
+from . import branch as two_arm
 from . import condor
+from . import external as external_serving
 from . import stream as stream_chunks
-from .common import (PROXY_ENV, PYTHON, REPO, MkdirLease, append_jsonl, atomic, best_effort, harbor_result, read,
-                     seed, sha)
+from .common import (PROXY_ENV, PYTHON, REPO, MkdirLease, append_jsonl, atomic, atomic_text, best_effort, harbor_result,
+                     read, seed, sha)
 from .config import Campaign
 
 OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -97,6 +99,14 @@ def infrastructure_failure(result, finished, requests=None):
     if any(s in exc_type.lower() for s in ('environment', 'setup', 'connect', 'network', 'docker', 'imagepull')):
         return exc_type
     return None
+
+
+def outcome_readable(record):
+    """Whether arm F's outcome.json in the record dir reads back as a JSON object (False: missing, 0-byte, torn, EIO)."""
+    try:
+        return isinstance(json.loads((Path(record) / 'outcome.json').read_text()), dict)
+    except (OSError, ValueError):
+        return False
 
 
 def failure_phase(item):
@@ -286,6 +296,8 @@ def pick_per_task(tasks, target, have, active, assigned, cap):
 
 
 class Controller:
+    branch, upstream = {}, None   # two-arm evals (set in __init__; class defaults for partial test controllers)
+
     def __init__(self, campaign):
         self.c = campaign
         self.ops = campaign.ops
@@ -325,6 +337,9 @@ class Controller:
         for item in self.s['items'].values():  # recorded before WorkerInterrupted existed
             if item['status'] == 'finished' and item.get('interrupted') and not item.get('infrastructure_failure'):
                 item['infrastructure_failure'] = 'WorkerInterrupted'
+        # ev2 two-arm evals (synth/branch.py): arm F records each attempt; arm C replays arm F's records
+        self.branch = campaign.config.get('branch') or {}
+        self.upstream = two_arm.Upstream(campaign) if self.branch.get('replay_from') else None
 
     # ---------------------------------------------------------------- state
     def save(self, force=False):
@@ -391,6 +406,16 @@ class Controller:
         if backend.get('dp_size', 1) > 1:  # internal DP: pin the attempt to its least-loaded rank
             load = collections.Counter(i.get('dp_rank') for i in self.active(backend=backend['name']))
             extra['dp_rank'] = min(range(backend['dp_size']), key=lambda r: (load[r], r))
+        if self.external():   # the attempt follows raw/<uid>/endpoint.txt (follow_external moves it off a gone server)
+            extra['endpoint_file'] = True
+        if self.branch.get('record'):   # arm F: the guard records up to the branch point (pi_branch.Recorder)
+            extra['branch_record'] = str(two_arm.record_dir(self.c.root, kind, task, attempt))
+        if self.upstream is not None and kind == 'eval':   # arm C: replay arm F's record of this attempt
+            extra.update(branch_replay=self.upstream.replay_dir(task, attempt), branch_pace=self.branch['pace'],
+                         # provenance only: the arm F attempt this replay continues (a repaired copy keeps its
+                         # uid); it reaches the eval manifest's generation, where evals2/swesci pairs arms by it
+                         branch_source_uid=self.upstream.replay_uid(task, attempt),
+                         branch_pace_cap=self.branch['pace_cap'], branch_exact=self.branch.get('exact', True))
         if extra.get('task_kind', kind) == 'train' and (bundle := self.stream_bundle(task)):
             extra['bundle'] = bundle  # a streamed task: the worker extracts its chunk first
         item = {'id': uid, 'kind': kind, 'task': task, 'attempt': attempt, 'retry': retry,
@@ -457,8 +482,8 @@ class Controller:
         exports and verification can take an hour at scale and need no GPU. For good: closed (operator, tail rule or
         a reached "saved" budget), or the flushed, finalized corpus meets the target; a stop on live counts can still
         resume when an export is quarantined."""
-        if (self.s.get('serving_released') or not self.s['train_stop'] or self.active() or self.pending_work()
-                or self.retained_serving()):
+        if (self.s.get('serving_released') or self.external() or not self.s['train_stop'] or self.active()
+                or self.pending_work() or self.retained_serving()):
             return
         if not (self.train_closed() or (self.training_flush_complete() and self.train_target_reached(finalized_only=True))):
             return
@@ -474,6 +499,8 @@ class Controller:
         """Serving jobs in use: the campaign's count, or fewer by the hot override ops/admission-policy.json
         serving_jobs (user, 2026-10-26: "if we can't keep up the concurrency, we could just reduce the number of
         gpus"); jobs above it drain and are released (scale_down)."""
+        if self.external():
+            return 0   # shared servers: no serving jobs of our own
         jobs = self.c.config['serving']['jobs']
         return max(1, min(jobs, int(self.policy().get('serving_jobs', jobs))))
 
@@ -481,7 +508,7 @@ class Controller:
         """[serving.autoscale] (synth/autoscale.py), None when off. Owned serving only: a campaign that adopts another
         campaign's serving jobs (adopt_ops) does not scale them."""
         p = autoscale.params(self.c.config['serving'])
-        return p if p['enabled'] and not self.c.config['serving'].get('adopt_ops') else None
+        return p if p['enabled'] and not self.c.config['serving'].get('adopt_ops') and not self.external() else None
 
     def autoscale_state(self, q):
         """The engines the autoscale policy keeps in use (s['autoscale']['wanted']): on the first call, the jobs already
@@ -502,7 +529,7 @@ class Controller:
         """(Re)submit the serving jobs in use. Never above the live cap serving_jobs() (#234: a controller restart with
         ceiling 10 and cap 7 started all 10, m1-hero 2026-11-04), never a released index, and under autoscale only the
         indices the policy keeps in use. Jobs already running are left to scale_down (drain, then release)."""
-        if self.s.get('serving_released'):
+        if self.s.get('serving_released') or self.external():
             return
         jobs, cap = self.c.config['serving']['jobs'], self.serving_jobs()
         wanted = set(self.autoscale_state(q)['wanted']) if self.autoscale_params() else None
@@ -552,6 +579,15 @@ class Controller:
         published replicas, so check_backends interrupts attempts only when an engine restarted or its job
         ended, never because the supervisor was slow to publish (a 4-minute stall writing to /data on one
         node once interrupted every attempt on a healthy engine)."""
+        if self.external():
+            ready, notes = external_serving.backends(self.c.config, self.c.protocol,
+                                                     self.s.setdefault('external_ids', {}), include_stale=include_stale)
+            seen = (sorted({b['external'] for b in ready.values()}), notes)
+            if not include_stale and list(seen) != self.s.get('external_seen'):
+                self.s['external_seen'] = list(seen)
+                self.c.log(f'External serving: {seen[0]} take new attempts'
+                           + ''.join(f'; {n} left out: {why}' for n, why in sorted(notes.items())))
+            return ready
         ready = {}
         for index in range(self.c.config['serving']['jobs']):
             latest = condor.latest(self.c, 'serving', index)
@@ -601,6 +637,8 @@ class Controller:
 
     def check_backends(self, ready):
         """Interrupt attempts whose pinned backend restarted or vanished."""
+        if self.external():
+            return self.follow_external(ready)
         seen = self.s.setdefault('backend_missing_since', {})
         now = time.time()
         for item in self.active():
@@ -611,6 +649,50 @@ class Controller:
             seen.setdefault(identity, now)
             if now - seen[identity] > 90:
                 self.interrupt(lambda i, identity=identity: i['backend_identity'] == identity, 'OwnedBackendRestart')
+        for identity in list(seen):
+            if now - seen[identity] > 3600:
+                del seen[identity]
+
+    def follow_external(self, view):
+        """[serving] external: an attempt whose shared server is gone (its endpoints.json removed, renamed to another
+        job, or stale for 5 min) moves to the listed server with the most room: its raw/<uid>/endpoint.txt is rewritten
+        and the item relabelled. The attempt's guard re-reads that file on every request and answers 503 while the old
+        server is unreachable, which the continuation proxy holds (up to 30 min) and retries, so the session continues
+        there (cold prefix cache, history intact). With no listed server it waits; after 25 min it is interrupted.
+        Attempts started without an endpoint file keep the owned-serving rule (interrupted after 90 s)."""
+        seen = self.s.setdefault('backend_missing_since', {})
+        now, targets = time.time(), None
+        for item in self.active():
+            identity = item['backend_identity']
+            b = view.get(item['backend'])
+            if b and b['identity'] == identity and not b.get('publisher_stale'):
+                seen.pop(identity, None)
+                continue
+            since = seen.setdefault(identity, now)
+            gone = not b or b['identity'] != identity or now - since > 300
+            if not item.get('endpoint_file'):
+                if now - since > 90:
+                    self.interrupt(lambda i, identity=identity: i['backend_identity'] == identity, 'OwnedBackendRestart')
+                continue
+            if not gone:
+                continue
+            if targets is None:
+                ready, _ = external_serving.backends(self.c.config, self.c.protocol, self.s.setdefault('external_ids', {}))
+                cap = int(self.policy().get('max_agents_per_backend')
+                          or self.c.config['serving'].get('external_max_agents', external_serving.DEFAULT_MAX_AGENTS))
+                targets = {n: [r, cap - len(self.active(backend=n))] for n, r in ready.items() if n != item['backend']}
+            if not targets:
+                if now - since > 1500:
+                    self.interrupt(lambda i, identity=identity: i['backend_identity'] == identity, 'ExternalServerGone')
+                continue
+            name = max(targets, key=lambda n: (targets[n][1], n))
+            target = targets[name][0]
+            targets[name][1] -= 1
+            atomic_text(self.raw(item) / 'endpoint.txt', target['url'] + '\n')
+            item.setdefault('moves', []).append({'time': now, 'from': item['backend'], 'from_url': item['endpoint'],
+                                                 'to': name, 'to_url': target['url'], 'missing_since': since})
+            item.update(backend=name, backend_identity=target['identity'], endpoint=target['url'])
+            self.c.log(f'Moved {item["id"]} from {item["moves"][-1]["from"]} to {name} (server gone)')
         for identity in list(seen):
             if now - seen[identity] > 3600:
                 del seen[identity]
@@ -711,6 +793,12 @@ class Controller:
                 continue
             if latest and now - latest['time'] < 90:
                 continue
+            if latest:   # missing from this tick's snapshot: never a second job on a live worker's index
+                hb = self.heartbeats().get(index) or read(self.ops / 'workers' / str(index) / 'heartbeat.json', {})
+                if hb.get('job_id') == latest['job_id'] and now - (hb.get('updated_at') or 0) < 90:
+                    continue   # its own heartbeat is fresh: alive, whatever the snapshot (or a partial condor_q) says
+                if not self.worker_gone(latest['job_id']):
+                    continue
             if latest:  # Condor confirms the worker ended: settle its attempts first
                 for item in self.active():
                     if item['worker'] == index and not (self.raw(item) / 'worker-result.json').exists():
@@ -742,6 +830,28 @@ class Controller:
                 bid, cheap_room = {'cheap': cheap_room > 0}, cheap_room - 1
             condor.submit_worker(self.c, index, latest['generation'] + 1 if latest else 0, shape, avoid=avoid, **bid)
             submissions += 1
+
+    def worker_gone(self, job_id):
+        """Whether an owned worker job absent from the tick's queue snapshot has left the queue: a direct condor_q of
+        its id must not find it (or find it completed). ev2-deepswe 12-05 (Super DeepSWE F, index 4): a running worker
+        missing from one snapshot was taken as ended; a second job was submitted on its index, both served the same
+        inbox and heartbeat, and the loser of each race failed pre-agent (14 redraws). Settling its attempts as
+        OwnedWorkerLost would also cut live attempts. A failed query proves nothing: the worker is left for a later
+        tick. A removed job (status 3) still in the queue is waited for, as when the snapshot shows it."""
+        try:
+            ad = condor.query([job_id]).get(job_id)
+        except Exception as exc:  # noqa: BLE001
+            self.c.log(f'Owned worker {job_id} is missing from the queue snapshot; its direct query failed ({exc!r}): '
+                       f'left for a later tick')
+            return False
+        if ad is None or ad.get('JobStatus') == 4:
+            return True
+        seen = self.__dict__.setdefault('_snapshot_misses', set())   # logged once per job and process
+        if job_id not in seen:
+            seen.add(job_id)
+            self.c.log(f'Owned worker {job_id} is missing from the queue snapshot but queued (JobStatus '
+                       f'{ad.get("JobStatus")}): not replaced')
+        return False
 
     def cheap_bid_expired(self, ad, receipt, now):
         """An idle worker submitted at workers.cheap_bid (condor.worker_bid) that has waited
@@ -808,6 +918,16 @@ class Controller:
                 item['infrastructure_failure'] = failure
             if requests is not None:
                 item['model_requests'] = requests
+            if item.get('branch_record') and not item.get('infrastructure_failure'):   # arm F: final -> outcome.json
+                item['branch'] = best_effort(two_arm.write_outcome, item, self.raw(item))
+            if item.get('branch_replay'):   # arm C: how much of arm F's prefix was reused
+                summary = best_effort(two_arm.replay_summary, self.raw(item))
+                if summary:
+                    item['branch'] = {k: summary.get(k) for k in (
+                        'state', 'served', 'replayable_exchanges', 'diverged', 'branched', 'substituted_messages',
+                        'summary_substitutions', 'served_prompt_tokens', 'served_completion_tokens', 'served_seconds',
+                        'live_requests', 'live_summary_requests', 'live_prompt_tokens', 'live_completion_tokens',
+                        'exact', 'forced_substitutions', 'forced_by_class', 'state_risk')}
             host = short_host(finished.get('host'))
             if host:
                 item['host'] = host
@@ -1428,17 +1548,43 @@ class Controller:
         plan['issued'][task] += 1
         return task, attempt
 
+    def retry_branch_outcomes(self, verify=False):
+        """Arm F: write again the outcome.json of a finished attempt whose write failed (a Lustre EIO; best_effort left
+        item['branch'] None). Arm C waits for it until arm F completes, then flags the slot invalid. verify (once, before
+        finalizing): also rewrite an outcome.json that cannot be read back -- an EIO can leave it 0-byte or torn after
+        a write that reported success (12-05 review of #742), and arm C would settle that slot invalid."""
+        for item in self.s['items'].values():
+            if (item['kind'] == 'eval' and item.get('branch_record') and item['status'] == 'finished'
+                    and not item.get('infrastructure_failure')
+                    and (item.get('branch') is None or (verify and not outcome_readable(item['branch_record'])))):
+                item['branch'] = best_effort(two_arm.write_outcome, item, self.raw(item))
+
     def resolved_eval(self):
+        if self.upstream is not None:
+            self.upstream.refresh()
+        invalid = self.upstream.invalid() if self.upstream is not None else {}
         resolved = {}
         for item in self.s['items'].values():
             ex = self.indices['eval'].get(item['id'], {})
             if (item['kind'] == 'eval' and not item.get('infrastructure_failure') and item.get('reward') is not None
                     and ex.get('usable') and ex.get('finalized')):
                 key = (item['task'], item['attempt'])
+                if key in invalid:
+                    continue
                 if key in resolved:
                     raise ValueError(f'Duplicate scored evaluation attempt {key}')
                 resolved[key] = item
+        if self.upstream is not None:   # arm C: attempts arm F ended before the branch point count for both arms
+            for key, item in self.upstream.shared().items():
+                resolved.setdefault(key, item)
         return resolved
+
+    def settled_eval(self):
+        """Slots that need no more work. Upstream-invalid slots have no score."""
+        settled = set(self.resolved_eval())
+        if self.upstream is not None:
+            settled.update(self.upstream.invalid())
+        return settled
 
     def eval_candidates(self):
         """(task, attempt, retry) of every eval attempt that could still be started."""
@@ -1454,6 +1600,8 @@ class Controller:
             for task in self.c.tasks('eval'):
                 if (task, attempt) in resolved:
                     continue
+                if self.upstream is not None and self.upstream.state(task, attempt) != 'branched':
+                    continue   # arm C: arm F's attempt is not final yet, or ended before the branch point
                 prior = generations.get((task, attempt), [])
                 if any(i['status'] == 'active' for i in prior):
                     continue
@@ -1481,6 +1629,8 @@ class Controller:
         """(attempts still to start, attempts planned) over training and evaluation."""
         planned = self.c.eval_expected
         remaining = sum(1 for _ in self.eval_candidates())
+        if self.upstream is not None:   # arm C: arm F attempts still running are work still to start here
+            remaining += len(self.upstream.pending())
         if self.c.enabled('train') and not self.s['train_stop']:
             if self.mode == 'tokens' or self.budget_open() or self.budget_pending() or self.stream_wanted():
                 return math.inf, planned
@@ -1499,6 +1649,10 @@ class Controller:
         attempts are reported as such; the campaign finalizes and releases its serving."""
         capacity = sum(v['limit'] for v in status.values())
         if self.s.get('tail_closed') or not capacity:
+            return
+        if self.upstream is not None and self.upstream.pending():
+            # arm C (synth/branch.py): arm F's attempts still running are this campaign's work to come, not a tail
+            self.s.pop('tail_idle_since', None)
             return
         if self.serving_shared():
             # A live adopter runs on these GPUs, so they serve more than this tail: let the stragglers finish
@@ -1571,6 +1725,7 @@ class Controller:
         if not self.c.enabled('eval'):
             return
         records, resolved = [], self.resolved_eval()
+        invalid = self.upstream.invalid() if self.upstream is not None else {}
         for task in self.c.tasks('eval'):
             for attempt in range(self.c.eval_attempts):
                 histories = [i for i in self.s['items'].values()
@@ -1580,6 +1735,9 @@ class Controller:
                 records.append({'task': task, 'attempt': attempt, 'seed': seed(self.c.id, 'eval', task, attempt),
                     'resolved': canonical is not None, 'canonical_id': canonical and canonical['id'],
                     'reward': canonical and canonical['reward'],
+                    **({'upstream_invalid': invalid[task, attempt]} if (task, attempt) in invalid else {}),
+                    **({'shared_from': canonical['shared_from'], 'branch_record': canonical['branch_record']}
+                       if canonical and canonical.get('shared_from') else {}),
                     'generations': [{**i, 'trajectory_export': self.indices['eval'].get(i['id']),
                         'artifact_inventory': str(inventory / f'{i["id"]}.json')} for i in histories]})
         atomic(self.c.eval / 'manifest.json', {**common, 'kind': 'eval', 'attempts_per_task': self.c.eval_attempts,
@@ -1605,9 +1763,12 @@ class Controller:
             interval = [boot[249], boot[9749]]
         passed = sum(i['reward'] >= 1 for i in resolved.values())
         unresolved = collections.Counter()
+        invalid = self.upstream.invalid() if self.upstream is not None else {}
         for task in tasks:
             for a in range(attempts):
-                if (task, a) not in resolved:
+                if (task, a) in invalid:
+                    unresolved['invalid_upstream'] += 1
+                elif (task, a) not in resolved:
                     prior = [i for i in self.s['items'].values() if i['kind'] == 'eval' and i['task'] == task and i['attempt'] == a]
                     last = max(prior, key=lambda i: i['retry']) if prior else {}
                     unresolved[last.get('infrastructure_failure') or last.get('exception_type') or 'not_run'] += 1
@@ -1718,9 +1879,61 @@ class Controller:
     # ------------------------------------------------------------- admission
     def admission(self, ready):
         """name -> backend status: paused, limit (agent capacity), room (new attempts allowed now), active."""
+        if self.external():
+            return self.admission_external(ready)
         if self.policy().get('mode') == 'kv_fit':
             return self.admission_kv_fit(ready)
         return self.admission_limits(ready)
+
+    def external(self):
+        """[serving] external is set: the campaign runs on shared servers of the registry (synth/external.py)."""
+        return external_serving.configured(self.c.config)
+
+    def admission_external(self, ready):
+        """Shared servers (synth/external.py): up to external_max_agents attempts per server (live override:
+        max_agents_per_backend), and none new while the server's queue (num_requests_waiting) has stayed above zero
+        for external_wait_hold_sec (60) -- the pool clients' rule, so every user of a shared server backs off
+        together -- or its /metrics cannot be read. The server's KV is shared with other users: no KV fit here.
+        Optional pool-manager caps (off unless set; ds pool rules 12-04): external_max_server_load pauses while the
+        server's running + waiting requests (all clients) reach it; external_min_tok_s_per_running pauses while its
+        generated tok/s per running request (>= 20 running) has stayed below it for external_wait_hold_sec."""
+        now, policy = time.time(), self.policy()
+        cap = int(policy.get('max_agents_per_backend')
+                  or self.c.config['serving'].get('external_max_agents', external_serving.DEFAULT_MAX_AGENTS))
+        hold = policy.get('external_wait_hold_sec', 60)
+        max_load, min_rate = policy.get('external_max_server_load'), policy.get('external_min_tok_s_per_running')
+        samples = dict(zip(ready, self.pool.map(lambda nb: self.backend_sample(nb[0], nb[1], now), ready.items())))
+        status = {}
+        for name in ready:
+            b = self.s['backends'].setdefault(name, {})
+            sample = samples[name]
+            raw = sample.get('raw', {})
+            waiting = raw.get('wait') or 0
+            if waiting > 0:
+                b.setdefault('waiting_since', now)
+            else:
+                b.pop('waiting_since', None)
+            running, rate = raw.get('run') or 0, sample.get('srv_gen_tok_s')
+            if min_rate and running >= 20 and rate is not None and rate / running < float(min_rate):
+                b.setdefault('slow_since', now)
+            else:
+                b.pop('slow_since', None)
+            causes = [c for c, cond in (('stale_metrics', now - sample.get('timestamp', 0) > 100),
+                                        ('server_queue', b.get('waiting_since') and now - b['waiting_since'] > hold),
+                                        ('server_load', max_load and running + waiting >= float(max_load)),
+                                        ('server_slow', b.get('slow_since') and now - b['slow_since'] > hold))
+                      if cond]
+            active = len(self.active(backend=name))
+            status[name] = {'paused': bool(causes), 'limit': cap, 'active': active,
+                            'room': 0 if causes else max(0, cap - active), 'causes': causes, 'kv': raw.get('kv'),
+                            'running': raw.get('run'), 'waiting': waiting, 'hit': sample.get('hit'),
+                            'gen_tok_s': sample.get('srv_gen_tok_s'), 'external': ready[name].get('external')}
+        best_effort(atomic, self.ops / 'admission.json', {'updated_at': now, 'policy': policy, 'mode': 'external',
+                                                          'backends': status})
+        best_effort(append_jsonl, self.ops / 'metrics' / 'admission-samples.jsonl', {'time': now, 'backends': {
+            k: {kk: v[kk] for kk in ('paused', 'limit', 'active', 'kv', 'waiting', 'running', 'hit', 'causes')}
+            for k, v in status.items()}})
+        return status
 
     def admission_kv_fit(self, ready):
         """synth/admission.py: admit while in-flight KV plus idle agents' cached contexts fit the KV."""
@@ -1884,8 +2097,9 @@ class Controller:
         pending = 0
         if self.c.enabled('eval'):
             active = {(i['task'], i['attempt']) for i in self.active('eval')}
-            pending += sum((t, a) not in active for t in self.c.tasks('eval') for a in range(self.c.eval_attempts)
-                           if (t, a) not in self.resolved_eval())
+            settled = self.settled_eval()
+            pending += sum((t, a) not in active and (t, a) not in settled for t in self.c.tasks('eval')
+                           for a in range(self.c.eval_attempts))
         if self.c.enabled('train') and not self.s['train_stop']:
             if self.mode == 'tokens':
                 return math.inf
@@ -1936,7 +2150,7 @@ class Controller:
         admission limits, the least-loaded job stops taking attempts (draining) and is
         released once its last pinned attempt ends; it comes back if work grows again.
         Idle workers beyond what the remaining work needs are retired the same way."""
-        jobs = self.c.config['serving']['jobs']
+        jobs = 0 if self.external() else self.c.config['serving']['jobs']   # shared servers: nothing to drain
         released = self.s.setdefault('released_serving', [])
         draining = self.s.setdefault('draining_serving', [])
         cap, capped = self.serving_jobs(), self.s.setdefault('capped_serving', {})
@@ -2060,8 +2274,8 @@ class Controller:
         pending = 0
         if self.c.enabled('eval'):
             live = {(i['task'], i['attempt']) for i in self.active('eval')}
-            resolved = self.resolved_eval()
-            pending += sum((t, a) not in live and (t, a) not in resolved for t in self.c.tasks('eval')
+            settled = self.settled_eval()
+            pending += sum((t, a) not in live and (t, a) not in settled for t in self.c.tasks('eval')
                            for a in range(self.c.eval_attempts))
         if self.c.enabled('train') and not self.s['train_stop']:
             if self.mode == 'tokens':
@@ -2173,11 +2387,12 @@ class Controller:
         with self.timed('scale_down'):
             self.scale_down(q, status)
         self.tail_check(status)
-        eval_done = ((len(self.resolved_eval()) == self.c.eval_expected or self.s.get('tail_closed'))
+        eval_done = ((len(self.settled_eval()) == self.c.eval_expected or self.s.get('tail_closed'))
                      and not self.active('eval'))
         train_done = (not self.c.enabled('train') or
                       (self.s['train_stop'] and self.training_flush_complete() and not self.active('train')))
         if eval_done and train_done:
+            self.retry_branch_outcomes(verify=True)   # arm F: a last try for an outcome write that failed or tore
             self.s['stage'] = 'finalizing'
 
     # ------------------------------------------------------------ image affinity + proxy breaker
@@ -2360,7 +2575,7 @@ class Controller:
     def finalize(self, q):
         self.export(force=True)
         if not self.train_target_reached(finalized_only=True) or (
-                len(self.resolved_eval()) != self.c.eval_expected and not self.s.get('tail_closed')):
+                len(self.settled_eval()) != self.c.eval_expected and not self.s.get('tail_closed')):
             self.s['stage'], self.s['train_stop'] = 'running', False
             self.s.pop('artifacts_verified', None)
             if self.s.pop('serving_released', None):  # released early: bring serving back
@@ -2599,6 +2814,7 @@ class Controller:
                             atomic(inbox, item)
                     with self.timed('republish'):
                         list(self.pool.map(republish, self.active()))
+                        self.retry_branch_outcomes()
                 with self.timed('harvest'):
                     self.harvest()
                 with self.timed('export'):

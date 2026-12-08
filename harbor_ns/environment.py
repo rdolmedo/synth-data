@@ -214,6 +214,8 @@ class Service:
     box: Sandbox | None = None
     ip: str | None = None
     proc: Any = None  # the service's main process (ENTRYPOINT + CMD), if any
+    proxy: dict[str, str] = field(default_factory=dict)  # proxy variables in its environment (_service_proxy)
+    proxy_hosts: dict[str, str] = field(default_factory=dict)  # the pod's service names, for those variables
 
 
 def _interp(value: Any, env: dict[str, str]) -> Any:
@@ -633,6 +635,15 @@ class NsEnvironment(BaseEnvironment):
         start = (next(_CPU_COUNTER) + self._campaign_cpu_offset) * k
         return [allowed[(start + i) % len(allowed)] for i in range(k)]
 
+    @staticmethod
+    def _service_proxy(s: Service, hosts: dict[str, str], internet: bool) -> dict[str, str]:
+        """A service's proxy variables under a network state (service_proxy_env), JVM options appended to its own."""
+        px = service_proxy_env(hosts, s.rootfs, internet)
+        for k in ("MAVEN_OPTS", "GRADLE_OPTS"):
+            if k in px and (k in s.meta.env or k in s.environment):
+                px[k] = f"{s.environment.get(k, s.meta.env.get(k, ''))} {px[k]}".strip()
+        return px
+
     async def _start_service(self, s: Service, hosts: dict[str, str], cpus, internet: bool) -> None:
         assert self._pod is not None and self._pod_dir is not None and s.meta is not None
         binds: list[tuple[str, str]] = []
@@ -669,10 +680,8 @@ class NsEnvironment(BaseEnvironment):
                 vol.mkdir(parents=True, exist_ok=True)
                 binds.append((str(vol), tgt))
         binds.sort(key=lambda b: len(Path(b[1]).parts))  # Docker mounts parents before nested targets
-        px = service_proxy_env(hosts, s.rootfs, internet)
-        for k in ("MAVEN_OPTS", "GRADLE_OPTS"):
-            if k in px and (k in s.meta.env or k in s.environment):
-                px[k] = f"{s.environment.get(k, s.meta.env.get(k, ''))} {px[k]}".strip()
+        px = self._service_proxy(s, hosts, internet)
+        s.proxy, s.proxy_hosts = px, hosts
         env = {**s.meta.env, **s.environment, **px}
         env.setdefault("HOME", "/root")
         hostname = s.name if len(self._services) > 1 else secrets.token_hex(6)
@@ -905,6 +914,16 @@ class NsEnvironment(BaseEnvironment):
         for s in self._services.values():
             if s.box is not None:
                 await s.box.set_internet(on)
+                # The proxy variables follow the policy, by the rules of a service started under it. A task whose
+                # [environment] / [verifier.environment] sets no network mode starts online and goes offline per
+                # phase ([agent] / [verifier] network_mode), and kept the online cluster proxy variables, which
+                # HARBOR_NS_OFFLINE_NO_PROXY=1 could not drop. DeepSWE v1.1 (all 113 tasks) is such a task: 6 oracles
+                # scored 0 in the no-network verifier, their httpx/kombu/gql tests reading the proxy variables
+                # (Docker has none).
+                px = self._service_proxy(s, s.proxy_hosts, on)
+                if px != s.proxy:
+                    await s.box.replace_env(s.proxy, px, {**s.meta.env, **s.environment})
+                    s.proxy = px
 
     # ---- exec & files
     @property

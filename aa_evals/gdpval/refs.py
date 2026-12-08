@@ -3,6 +3,7 @@ attempt per reference, in one A/B order.
 
   python -m aa_evals.gdpval.refs plan  --run RUN --pool POOL [--refs R1,R2]
   python -m aa_evals.gdpval.refs judge --run RUN --pool POOL [--judge-arm ARM] [--judge-endpoint SPEC] [--concurrency 16]
+  python -m aa_evals.gdpval.refs fit   --pool POOL [--run RUN] [--judge-arm ARM]
 
 This is c30's `aa-evals-coord/c30/ops/gdpval_refs/refs.py` (itself gdpval_pool_20261109's ladder.py), with the run,
 the pool, the references and the arm as arguments; the draws are unchanged, so a c30 pool re-planned here is the same.
@@ -18,6 +19,8 @@ judge: pool.judge_pool on just the planned (pair, order) items (the other order 
        memory). Pass 2 retries once every item without a winner (an error row, or no row after an infra exception).
        Retried rows are appended; the last row per (pair, order) is the result, and matches/<arm>.jsonl is rewritten
        that way if a retry happened (the raw log is kept beside it). Re-running judge resumes.
+fit:   the run's AAI-open v0.1-v0.3 GDPval Elo: the 1-D MLE of its pool matches against the references held fixed at
+       REF_ELO (1426.73 / 731.5), c30's fit and bootstrap (the c30 / c30n leaderboard rows; VERSIONS.md). Prints JSON.
 """
 from __future__ import annotations
 
@@ -25,10 +28,13 @@ import argparse
 import asyncio
 import hashlib
 import json
+import math
 import os
 import threading
 import time
 from pathlib import Path
+
+import numpy as np
 
 from aa_evals.gdpval import pool as P
 from aa_evals.gdpval.run import now
@@ -87,6 +93,77 @@ def plan(run: str, pool: Path, refs: list[str]) -> dict:
     return meta
 
 
+# ------------------------------------------------------------------------------------------------ the fit
+# The v0.1-v0.3 slot (the c30 / c30n leaderboard tables, VERSIONS.md's "v0.3 Elo (two refs)"): the run against the two
+# references held FIXED at these Elos (AA's values on the 2026-11-10 scale), from its pool matches alone.
+REF_ELO = {'m36-qwen38-xhigh-gdpval-full': 1426.73, 'm36-lightning-gdpval-full': 731.5}
+PRIOR_MU, PRIOR_VAR = 1000.0, 1000.0 ** 2   # c30's weak normal prior (Elo units)
+K = math.log(10) / 400
+
+
+def fit_1d(r, y, w) -> float:
+    """Weighted 1-D MLE of one player's Elo against opponents at fixed Elos r, scores y (1 win, 0.5 tie, 0 loss), with
+    the prior N(PRIOR_MU, PRIOR_VAR). c30's fit (aa-evals-coord/status/gdpval_ladder.py `fit`), unchanged."""
+    if w.sum() == 0:
+        return float('nan')
+    e = float(np.average(r, weights=w))
+    for _ in range(100):
+        p = 1 / (1 + 10 ** ((r - e) / 400))
+        g = K * np.sum(w * (y - p)) - (e - PRIOR_MU) / PRIOR_VAR
+        h = -K * K * np.sum(w * p * (1 - p)) - 1 / PRIOR_VAR
+        step = g / h
+        e -= step
+        if abs(step) < 1e-6:
+            break
+    return e
+
+
+def observations(pool: Path, run: str | None = None, arm: str = ARM,
+                 ref_elo: dict[str, float] = REF_ELO) -> tuple[str, list[tuple[str, float, float]], int]:
+    """(run, [(task, reference Elo, the run's score)], errors) from the pool's matches: the last row per (pair, order),
+    rows with an error or no score_a counted as errors, only run-vs-reference pairs. `run` defaults to pool.json's."""
+    if run is None:
+        meta = json.loads((pool / 'pool.json').read_text())
+        run = meta.get('run') or meta['runs'][0]
+    last = {}
+    for x in P.read_jsonl(pool / 'matches' / f'{arm}.jsonl'):
+        last[(x['pair'], x.get('order'))] = x
+    obs, err = [], 0
+    for x in last.values():
+        if x.get('error') or x.get('score_a') is None:
+            err += 1
+            continue
+        a, b = x['a']['run'], x['b']['run']
+        if a == run and b in ref_elo:
+            obs.append((x['task_id'], ref_elo[b], float(x['score_a'])))
+        elif b == run and a in ref_elo:
+            obs.append((x['task_id'], ref_elo[a], 1 - float(x['score_a'])))
+    return run, obs, err
+
+
+def fit(pool: Path, run: str | None = None, arm: str = ARM, n_boot: int = 1000, seed: int = 0,
+        ref_elo: dict[str, float] = REF_ELO) -> dict | None:
+    """The run's v0.1-v0.3 GDPval Elo: fit_1d on its pool observations, and a task bootstrap (c30's: `n_boot`
+    multinomial draws of the tasks, seed 0) for the 95% percentile CI and the SE. None without observations."""
+    run, obs, err = observations(pool, run, arm, ref_elo)
+    if not obs:
+        return None
+    tasks = sorted({o[0] for o in obs})
+    tix = {t: i for i, t in enumerate(tasks)}
+    r = np.array([o[1] for o in obs])
+    y = np.array([o[2] for o in obs])
+    t = np.array([tix[o[0]] for o in obs])
+    est = fit_1d(r, y, np.ones(len(obs)))
+    out = {'run': run, 'elo': est, 'ci95': None, 'se_elo': None, 'n_tasks': len(tasks), 'n_judged': len(obs),
+           'n_errors': err}
+    if n_boot:
+        draws = np.random.default_rng(seed).multinomial(len(tasks), np.full(len(tasks), 1 / len(tasks)), size=n_boot)
+        boot = np.array([fit_1d(r, y, d[t].astype(float)) for d in draws])
+        out.update(ci95=[float(np.percentile(boot, 2.5)), float(np.percentile(boot, 97.5))],
+                   se_elo=float(boot.std(ddof=1)))
+    return out
+
+
 def judge(pool: Path, arm: str, endpoint: str | None, concurrency: int, images: int, deadline: float = 0.0) -> dict:
     out = pool / 'matches' / f'{arm}.jsonl'
     out.parent.mkdir(exist_ok=True)
@@ -143,8 +220,8 @@ def judge(pool: Path, arm: str, endpoint: str | None, concurrency: int, images: 
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
-    ap.add_argument('what', choices=['plan', 'judge'])
-    ap.add_argument('--run', required=True, help='the GDPval run to place, e.g. c31-gemma26-gdpval')
+    ap.add_argument('what', choices=['plan', 'judge', 'fit'])
+    ap.add_argument('--run', help="the GDPval run to place, e.g. c31-gemma26-gdpval (fit: default pool.json's)")
     ap.add_argument('--pool', required=True, help='pool name under runs/gdpval/_pools, e.g. c31-refs-gemma26')
     ap.add_argument('--refs', default=','.join(REFS), help='reference runs (comma-separated)')
     ap.add_argument('--judge-arm', default=ARM)
@@ -155,10 +232,15 @@ def main(argv=None):
     ap.add_argument('--min-success', type=float, default=0.0,
                     help='judge: exit 1 if fewer than this share of the planned items have a winner')
     a = ap.parse_args(argv)
+    pool = P.POOLS / a.pool
+    if a.what == 'fit':
+        print(json.dumps(fit(pool, a.run, a.judge_arm)))
+        return 0
+    if not a.run:
+        ap.error('--run is required for plan and judge')
     refs = [r for r in a.refs.split(',') if r]
     if a.run in refs:
         raise SystemExit(f'{a.run} is one of the references')
-    pool = P.POOLS / a.pool
     if a.what == 'plan':
         plan(a.run, pool, refs)
         return 0

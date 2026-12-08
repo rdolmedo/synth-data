@@ -26,6 +26,7 @@ import tarfile
 import zlib
 from pathlib import Path
 
+from aa_evals.common import runpack   # pi_eval runs may be packed once finished (#706)
 from aa_evals.common.pi_eval import finish_map
 
 from . import safeio
@@ -35,15 +36,15 @@ TEACHER = 'nemotron35-super'
 
 def read_attempt(adir: Path):
     """-> (record | None, reason). Reads only the files it needs from trial.tar.gz."""
-    o = json.loads((adir / 'outcome.json').read_text())
+    o = json.loads(runpack.read_bytes(adir / 'outcome.json'))
     if o.get('infrastructure_failure'):
         return None, 'infrastructure_failure'
     arc = adir / 'trial.tar.gz'   # outcome.json's absolute trial_archive is stale once a run dir moves
-    if not arc.exists():
+    if not runpack.exists(arc):
         return None, 'no_archive'
     trial = o['trial_dir_in_archive']
     sessions, first, reward_txt, logs = [], None, None, {}
-    with tarfile.open(arc, 'r:gz') as tf:
+    with runpack.open(arc) as f, tarfile.open(fileobj=f, mode='r:gz') as tf:
         for m in tf:
             if not m.isfile():
                 continue
@@ -126,8 +127,8 @@ def main():
     for run in a.runs:   # #375 sftnotice: refuse a v3 (non-sticky) notice run before any shard is written
         finish_map.run_settings(str(run))
     for run in a.runs:
-        for adir in sorted((Path(run) / 'attempts').iterdir()):
-            if not (adir / 'outcome.json').exists():
+        for adir in [Path(run) / 'attempts' / n for n in runpack.listdir(Path(run) / 'attempts')]:
+            if not runpack.exists(adir / 'outcome.json'):
                 counts['unfinished'] += 1
                 continue
             if adir.name.split('__')[0] in drop:

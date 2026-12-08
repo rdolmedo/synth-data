@@ -9,7 +9,9 @@ owners for real, inside the pod's user namespace, on the sandbox's overlay (the 
 
 Where the records come from: a locally built rootfs keeps the xattrs (scanned, cached per layer list); an image
 unpacked from the shared squashfs cache (unsquashfs -no-xattrs: a rootless unpack can't set them all) gets
-``owners.json`` next to its rootfs, read from a read-only squashfuse mount of the squashfs at unpack time.
+``owners.json`` next to its rootfs, read from a read-only squashfuse mount of the squashfs at unpack time. An image
+persisted as a delta on its base (#704, layers.py) gets the base's records (those its rootfs copy of the base carries)
+plus the delta's, minus the paths the delta removed or replaced.
 """
 from __future__ import annotations
 
@@ -37,7 +39,7 @@ def _scan(top: Path) -> dict[str, tuple[int, int] | None]:
         if rel_root == ".":
             dirs[:] = [d for d in dirs if d not in SKIP_TOP]
         for name in [*dirs, *files]:
-            rel = "/" + os.path.normpath(os.path.join(rel_root, name)).lstrip("./")
+            rel = "/" + (name if rel_root == "." else f"{rel_root}/{name}")   # (lstrip("./") ate ".name" at top)
             try:
                 v = os.getxattr(os.path.join(root, name), XATTR, follow_symlinks=False).decode()
                 u, g = (int(x) for x in v.split(":"))
@@ -70,6 +72,41 @@ def owners_from_sqfs(sqfs: Path, out: Path, log: Path | None = None) -> None:
         tmp.write_text(json.dumps(owners))
         os.replace(tmp, out)
         note(f"owners.json: {len(owners)} recorded owners")
+    finally:
+        try:
+            mnt.rmdir()
+        except OSError:
+            pass
+
+
+def owners_from_delta(delta: Path, rootfs: Path, out: Path, log: Path | None = None) -> None:
+    """Write owners.json for an image unpacked from a delta (unsquashfs -no-xattrs): every path in the delta takes
+    the delta's record (or none), every other path the record its rootfs carries from the base copy; removed paths
+    are gone from the rootfs."""
+    import tempfile  # noqa: PLC0415
+
+    def note(msg: str) -> None:
+        if log is not None:
+            with open(log, "a") as f:
+                f.write(f"[owners] {msg}\n")
+
+    mnt = Path(tempfile.mkdtemp(prefix="owners-mnt-", dir=out.parent))
+    try:
+        r = subprocess.run(["squashfuse", str(delta), str(mnt)], capture_output=True, text=True)
+        if r.returncode != 0:
+            note(f"squashfuse failed, no owners.json: {r.stderr.strip()[:300]}")
+            return
+        try:
+            layer = _scan(mnt)
+        finally:
+            subprocess.run(["fusermount", "-u", str(mnt)], capture_output=True)
+        merged = {p: ug for p, ug in _scan(Path(rootfs)).items() if p not in layer}
+        merged.update(layer)
+        owners = sorted((p, ug[0], ug[1]) for p, ug in merged.items() if ug)
+        tmp = out.with_suffix(f".{os.getpid()}.tmp")
+        tmp.write_text(json.dumps(owners))
+        os.replace(tmp, out)
+        note(f"owners.json: {len(owners)} recorded owners (delta image)")
     finally:
         try:
             mnt.rmdir()

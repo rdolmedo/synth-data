@@ -24,6 +24,8 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+from tbshared import runpack   # a finished round may be packed whole (#706): status reads it from its zip
+
 from . import production as P
 
 CONDOR_STATES = {1: 'idle', 2: 'running', 3: 'removed', 4: 'completed', 5: 'held', 6: 'transferring', 7: 'suspended'}
@@ -106,15 +108,16 @@ def pending_ids(rd):
 
 
 def read_beats(rd):
-    """Every round job's heartbeat (<round>/shards/<owner>.json, pipeline.claims; one per job incarnation)."""
+    """Every round job's heartbeat (<round>/shards/<owner>.json, pipeline.claims; one per job incarnation; a packed
+    round's from its zip, #706)."""
     out = []
     try:
-        names = os.listdir(rd / 'shards')
+        names = runpack.listdir(rd / 'shards')
     except OSError:
         return out
     for n in names:
         if n.endswith('.json') and not n.startswith('.'):
-            b = P.read_json(rd / 'shards' / n)
+            b = runpack.read_json(rd / 'shards' / n, None)
             if isinstance(b, dict) and b.get('owner'):
                 out.append(b)
     return out
@@ -257,9 +260,9 @@ class Status:
         d, info = self.d, self.d.info
         jobinfo = P.read_json(P.BINDS / info['bind'] / 'job.json') or {}
         job = jobinfo.get('job_id') if (jobinfo.get('args') or {}).get('round') == info['round'] else None
-        beat = P.read_json(d.rd / 'bind' / 'HEARTBEAT') or {}
+        beat = runpack.read_json(d.rd / 'bind' / 'HEARTBEAT', None) or {}   # a packed round's from its zip (#706)
         try:
-            have = {n[:-5] for n in os.listdir(d.rd / 'bind') if n.endswith('.json')}
+            have = {n[:-5] for n in runpack.listdir(d.rd / 'bind') if n.endswith('.json')}
         except OSError:
             have = set()
         # the current specs' binding share (a re-plan replaces pending specs: older results stay in bind/)
@@ -650,6 +653,7 @@ class Replan:
         from .roundpack import RoundFiles
         if RoundFiles(self.rd).is_packed():   # #245: a packed round is finished; re-plans write into work/
             raise SystemExit(f'round {self.rd.name} is packed (roundpack): nothing to re-plan')
+        runpack.refuse_packed(self.rd, 'replan (it writes into work/)')
         self.lines = [l for l in (self.rd / 'specs.jsonl').read_text().splitlines() if l.strip()]
         self.specs = [json.loads(l) for l in self.lines]
         try:

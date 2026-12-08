@@ -2,7 +2,7 @@
 
   python -m synth.datasets tmax-base <base_intricate.def> <context_dir>
       build context of TMax's shared "intricate" base (its %post as one layer)
-  python -m synth.datasets register-base <context_dir> <ref> [--submit]
+  python -m synth.datasets register-base <context_dir> <ref> [--submit] [--replace]
       build that context with harbor_ns (in a CPU job with --submit) and publish the image as the
       shared harbor_ns base <ref>, so task Dockerfiles `FROM <ref>` reuse it instead of rebuilding
   python -m synth.datasets bundle <harbor_dir> <out.tar>
@@ -64,40 +64,46 @@ def safe_name(ref):
     return _safe_name(ref)
 
 
-def register_base(context, ref):
+def register_base(context, ref, replace=False):
     """Build `context` with harbor_ns, then publish its squashfs + metadata as shared base `ref`."""
     import asyncio
     from harbor_ns.cli import default_store
+    existing = HARBOR_NS_SHARED / 'bases' / f'{safe_name(ref)}.sqfs'
+    if existing.exists() and not replace:
+        # bases are immutable: task images persisted as deltas on this one (#704) would all go stale and be rebuilt
+        raise SystemExit(f'{existing} exists: register under a new ref (tag), or pass --replace')
     store = default_store()
-    key, rootfs, meta = asyncio.run(store.build(Path(context), label=f'base:{ref}'))
-    image = HARBOR_NS_SHARED / 'images' / f'{key}.sqfs'
-    for _ in range(120):  # the build persists its squashfs to the shared store
-        if image.exists() and image.with_suffix('.json').exists():
-            break
-        time.sleep(5)
-    target = HARBOR_NS_SHARED / 'bases' / f'{safe_name(ref)}.sqfs'
-    record = json.loads(image.with_suffix('.json').read_text())
-    record.update(base=ref, oci=True)  # oci: no registry lookup for this local-only ref
-    record['env'] = {**record.get('env', {}), **json.loads((Path(context) / 'base.env.json').read_text())}
-    # A built image keeps nsfake's user.harborns.owner xattrs, and unsquashing those onto read-only
-    # files (postfix's postdrop) fails without root; bases pulled from a registry have neither.
-    work = Path(os.environ.get('_CONDOR_SCRATCH_DIR') or '/tmp') / 'synth-base'
-    shutil.rmtree(work, ignore_errors=True)
-    work.mkdir(parents=True)
-    subprocess.run(['unsquashfs', '-q', '-no-xattrs', '-d', str(work / 'rootfs'), str(image)], check=True,
-                   stdout=subprocess.DEVNULL)
-    subprocess.run(['chmod', '-R', 'u+rwX', str(work / 'rootfs')], check=True)
-    portable = work / 'base.sqfs'
-    subprocess.run(['mksquashfs', str(work / 'rootfs'), str(portable), '-comp', 'zstd', '-no-xattrs', '-quiet',
-                    '-no-progress', '-processors', '8'], check=True)
-    tmp = target.with_name(f'.{target.name}.{os.getpid()}')
-    subprocess.run(['dd', f'if={portable}', f'of={tmp}', 'bs=64M', 'oflag=direct', 'conv=fsync', 'status=none'], check=True)
-    tmp.replace(target)
-    atomic(target.with_suffix('.json'), record)
-    print(json.dumps({'ref': ref, 'image_key': key, 'base': str(target), 'env': record['env']}))
+    token = f'register-base-{os.getpid()}'
+    # The built rootfs itself, pinned (not the persisted image: since #704 that is a delta on ubuntu:22.04).
+    key, rootfs, meta = asyncio.run(store.build_pinned(Path(context), label=f'base:{ref}', token=token))
+    try:
+        target = HARBOR_NS_SHARED / 'bases' / f'{safe_name(ref)}.sqfs'
+        record = json.loads((store.image_dir(key) / 'meta.json').read_text())
+        record.pop('layout', None)
+        record.update(base=ref, oci=True)  # oci: no registry lookup for this local-only ref
+        record['env'] = {**record.get('env', {}), **json.loads((Path(context) / 'base.env.json').read_text())}
+        # A built image keeps nsfake's user.harborns.owner xattrs, and unsquashing those onto read-only
+        # files (postfix's postdrop) fails without root; bases pulled from a registry have neither.
+        work = Path(os.environ.get('_CONDOR_SCRATCH_DIR') or '/tmp') / 'synth-base'
+        subprocess.run(['chmod', '-R', 'u+rwX', str(work)], check=False, stderr=subprocess.DEVNULL)
+        shutil.rmtree(work, ignore_errors=True)
+        work.mkdir(parents=True)
+        subprocess.run(['cp', '-a', '--reflink=auto', str(rootfs), str(work / 'rootfs')], check=True)
+        subprocess.run(['chmod', '-R', 'u+rwX', str(work / 'rootfs')], check=True)
+        portable = work / 'base.sqfs'
+        subprocess.run(['mksquashfs', str(work / 'rootfs'), str(portable), '-comp', 'zstd', '-no-xattrs', '-quiet',
+                        '-no-progress', '-processors', '8'], check=True)
+        tmp = target.with_name(f'.{target.name}.{os.getpid()}')
+        subprocess.run(['dd', f'if={portable}', f'of={tmp}', 'bs=64M', 'oflag=direct', 'conv=fsync', 'status=none'],
+                       check=True)
+        tmp.replace(target)
+        atomic(target.with_suffix('.json'), record)
+        print(json.dumps({'ref': ref, 'image_key': key, 'base': str(target), 'env': record['env']}))
+    finally:
+        store.unmark_in_use(store.image_dir(key), token)
 
 
-def submit_register(context, ref, bid=56):
+def submit_register(context, ref, bid=56, replace=False):
     context = Path(context).resolve()
     env = {'USER': 'user', 'HOME': os.environ.get('HOME', '/home/user'), 'PYTHONNOUSERSITE': '1',
            'PATH': '/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin', 'PYTHONPATH': str(REPO), **PROXY_ENV}
@@ -105,7 +111,7 @@ def submit_register(context, ref, bid=56):
     sub = context / 'register.sub'
     sub.write_text(f'''universe = vanilla
 executable = {PYTHON}
-arguments = -u -m synth.datasets register-base {context} {ref}
+arguments = -u -m synth.datasets register-base {context} {ref}{' --replace' if replace else ''}
 initialdir = {REPO}
 output = {context}/register.$(Cluster).out
 error = {context}/register.$(Cluster).err
@@ -379,6 +385,8 @@ if __name__ == '__main__':
     p.add_argument('context')
     p.add_argument('ref')
     p.add_argument('--submit', action='store_true')
+    p.add_argument('--replace', action='store_true',
+                   help='overwrite an existing base (every image persisted as a delta on it is rebuilt, #704)')
     p = sub.add_parser('bundle')
     p.add_argument('harbor_dir')
     p.add_argument('out')
@@ -430,6 +438,6 @@ if __name__ == '__main__':
     elif a.op == 'tmax-base':
         tmax_base(a.definition, a.context)
     elif a.op == 'register-base':
-        submit_register(a.context, a.ref) if a.submit else register_base(a.context, a.ref)
+        submit_register(a.context, a.ref, replace=a.replace) if a.submit else register_base(a.context, a.ref, a.replace)
     elif a.op == 'bundle':
         bundle(a.harbor_dir, a.out)

@@ -8,6 +8,7 @@ import functools
 import json
 import os
 import re
+import threading
 from pathlib import Path
 
 TOKENIZER = '/data/aai/grug-b200/hf/ib-step18000-q175/tokenizer.json'
@@ -24,20 +25,42 @@ POLICY = 'response-p80-plus-10pct-v3-finalization'
 CAP_MARK = '[harbor-gen response cap reached; episode ended by the generation harness]'
 
 
-@functools.lru_cache(1)
+_TOKENIZERS = {}
+_TOKENIZER_LOCK = threading.Lock()
+
+
+def _load_once(key, build):
+    """build() once per key per process, even when many threads ask at the same moment (see _load_tokenizer)."""
+    v = _TOKENIZERS.get(key)
+    if v is None:
+        with _TOKENIZER_LOCK:
+            v = _TOKENIZERS.get(key)
+            if v is None:
+                v = _TOKENIZERS[key] = build()
+    return v
+
+
+def _load_tokenizer(path):
+    """One Tokenizer per file per process, loaded once even when many threads ask at the same moment (#604): an
+    lru_cache lets every caller that misses before the first load returns run its own Tokenizer.from_file (0.6 s of
+    GIL-holding work for the Super tokenizer), and in a 1-CPU client with hundreds of threads up to 5 concurrent loads
+    never finished while the lane heartbeat starved."""
+    def build():
+        from tokenizers import Tokenizer
+        return Tokenizer.from_file(path)
+    return _load_once(path, build)
+
+
 def tokenizer():
-    from tokenizers import Tokenizer
-    return Tokenizer.from_file(TOKENIZER)
+    return _load_tokenizer(TOKENIZER)
 
 
 SUPER_TOKENIZER = '/data/aai/models/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4/tokenizer.json'
 SUPER_EOS = '<|im_end|>'
 
 
-@functools.lru_cache(1)
 def super_tokenizer():
-    from tokenizers import Tokenizer
-    return Tokenizer.from_file(SUPER_TOKENIZER)
+    return _load_tokenizer(SUPER_TOKENIZER)
 
 
 def super_text(text):
@@ -66,8 +89,11 @@ def super_clip(m, cap):
     return out, encode(body(out))[:-1], True, cap
 
 
-@functools.lru_cache(1)
 def template():
+    return _load_once('template', _template)
+
+
+def _template():
     from jinja2.sandbox import ImmutableSandboxedEnvironment
     env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True)
     env.filters['tojson'] = lambda x, ensure_ascii=False, indent=None, separators=None, sort_keys=False: json.dumps(
@@ -236,4 +262,18 @@ def settings(env=None):
     assert p['total_response_tokens'] == p['warn_after_response_tokens'] + p['finish_response_tokens']
     if p.get('token_counting', 'snowball') not in ('snowball', 'backend-native', 'super'):
         raise ValueError('Unsupported response-budget token_counting')
+    if p.get('teacher_headroom') is not None:
+        if p.get('token_counting', 'snowball') == 'backend-native':
+            raise ValueError('teacher_headroom applies to snowball/super counting (backend-native counts the teacher)')
+        if not 1.0 <= float(p['teacher_headroom']) <= 2.0:
+            raise ValueError('teacher_headroom must be in [1, 2]')
     return p
+
+
+def teacher_request(cap, budget):
+    """The teacher's max_tokens for a turn whose budget cap is `cap` (in the budget's units). Default: the cap itself.
+    With 'teacher_headroom' h (opt-in, off unless the budget sets it; m5ds #578): ceil(cap x h), so a teacher whose
+    tokenizer needs more tokens than the budget's for the same text still reaches the cap in budget units; the reply
+    is then clipped and charged at the cap (response_budget_output.process)."""
+    h = budget.get('teacher_headroom')
+    return max(1, int(-(-cap * float(h) // 1))) if h else cap

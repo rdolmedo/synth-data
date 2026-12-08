@@ -8,6 +8,8 @@ copied with the job results. Existing agents and evaluation queues are unaffecte
 Chain per rollout: Pi (sandbox) -> inference/sticky_proxy.py (per-turn cap, capture)
 -> [tb_agents/response_budget_proxy.py (PI_RESPONSE_BUDGET)] -> tb_agents/pi_context_limit.py
 (exact context guard; PI_CONTEXT_POLICY=compact: none) -> backend.
+PI_CONTEXT_POLICY=compact_capped (#708): Pi's own auto-compaction, at most PI_MAX_COMPACTIONS times, enforced by the
+guard (tb_agents/pi_context_limit.py, COMPACTION_POLICY); the final window ends the attempt as `submit` does.
 
 One launcher for evaluation and synthesis (#480; aa-evals' and task-synthesis' copies merged). Where the two
 pipelines ran different defaults, PI_CONT16K_PROFILE picks them (each setting can still be set on its own):
@@ -28,7 +30,9 @@ Optional settings (environment; unset = off), both profiles:
              PI_CONT16K_STOP_SIGNAL=TERM|INT, PI_CONT16K_STOP_TIMEOUT=10,
              PI_GRACEFUL_INTERRUPT=1 (Harbor child: SIGINT + 60 s before the normal stop),
              $PI_CONT16K_RUN/harbor-environment.json.
-  Guard      PI_CONTEXT_POLICY=submit|compact, PI_CONTEXT_BACKEND_FILE (per-request endpoint file),
+  Guard      PI_CONTEXT_POLICY=submit|compact|compact_capped (+ PI_MAX_COMPACTIONS, PI_FINAL_COMPACTION_TEXT,
+             PI_COMPACTION_RESERVE, PI_COMPACTION_KEEP_RECENT, PI_SUMMARY_MAX_TOKENS),
+             PI_CONTEXT_BACKEND_FILE (per-request endpoint file),
              PI_CONTEXT_EXACT_HEADROOM=1, PI_CONTEXT_RENDERER, PI_CONTEXT_TOKENIZER, PI_CONTEXT_STATE,
              PI_GUARD_BOUND_SHORTCUT=1, PI_FINISH_WARN_AT, PI_FINISH_RESERVE, PI_FINISH_STICKY (the #375 finish
              notice; see tb_agents/pi_context_limit.py), PI_RESPONSE_BUDGET (tb_agents/response_budget.py, #406).
@@ -55,8 +59,8 @@ import uuid
 
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO))
-from tb_agents.pi_context_limit import (context_window, finish_policy, finish_settings, finish_sticky,
-                                        start_context_guard)
+from tb_agents.pi_context_limit import (CAPPED_CONTEXT_POLICY, compaction_record, compaction_settings, context_window,
+                                        finish_policy, finish_settings, finish_sticky, start_context_guard)
 from tb_agents.pi_continuation import VERSION, bundle_provenance, launch_cache, resampling_policy, verify_bundle
 from aa_evals.common.pi_eval.model_input import from_env as model_input_from_env
 
@@ -86,9 +90,11 @@ def guard_policy(env=None):
     context_policy and finish_notice ({warn_at, reserve[, sticky]} or None) from PI_FINISH_*."""
     warn_at, reserve = finish_settings(env)
     sticky = bool(warn_at or reserve) and finish_sticky(env)   # v4 sticky notices (finish-notices.jsonl = the map)
+    capped = compaction_settings(env)   # #708: the final window's finish notice; before it, none
     return {'context_policy': finish_policy(warn_at, reserve, sticky),
             'finish_notice': {'warn_at': warn_at, 'reserve': reserve, **({'sticky': True} if sticky else {})}
-            if (warn_at or reserve) else None}
+            if (warn_at or reserve) else None,
+            **({'compaction': compaction_record(capped)} if capped else {})}
 
 
 def usage_summary(logs, target):
@@ -278,9 +284,12 @@ def main(argv=None):
     # compaction disabled (tb_agents/pi_context_limit.py); 'compact' keeps Pi's normal
     # auto-compaction and only clamps max_tokens to the window in the proxy, the protocol of
     # campaign 20261015T215325Z (eval_q35/).
+    # 'compact_capped' (#708): Pi's auto-compaction at most PI_MAX_COMPACTIONS times, enforced by the guard, which
+    # runs as for 'submit' (the final window ends the attempt).
     policy = os.environ.get('PI_CONTEXT_POLICY', 'submit')
-    if policy not in ('submit', 'compact'):
-        raise SystemExit("PI_CONTEXT_POLICY must be 'submit' or 'compact'")
+    if policy not in ('submit', 'compact', CAPPED_CONTEXT_POLICY):
+        raise SystemExit("PI_CONTEXT_POLICY must be 'submit', 'compact' or 'compact_capped'")
+    compaction_settings()   # bad capped-compaction settings fail before any log dir exists
     backend_file = os.environ.get('PI_CONTEXT_BACKEND_FILE')
     if backend_file and (os.environ.get('PI_RESPONSE_BUDGET') or policy == 'compact'):
         # the guard would read the model endpoint itself, bypassing the response budget proxy / no guard runs
@@ -333,6 +342,10 @@ def main(argv=None):
     if environment_config is not None:
         protocol['harbor_environment'] = environment_config
     protocol['context_window'] = context_window()
+    if os.environ.get('PI_BRANCH_RECORD') or os.environ.get('PI_BRANCH_REPLAY'):   # ev2 shared prefix (pi_branch)
+        protocol['branch'] = {k: os.environ[v] for k, v in (('record', 'PI_BRANCH_RECORD'), ('replay', 'PI_BRANCH_REPLAY'),
+                              ('pace', 'PI_BRANCH_PACE'), ('pace_cap', 'PI_BRANCH_PACE_CAP'),
+                              ('exact', 'PI_BRANCH_EXACT')) if os.environ.get(v)}
     (logs / 'protocol.json').write_text(json.dumps(protocol, indent=2) + '\n')
     proxy = child = context_guard = response_guard = None
 
@@ -355,7 +368,8 @@ def main(argv=None):
         else:
             exact_output_cap = cap if os.environ.get('PI_CONTEXT_EXACT_HEADROOM') == '1' else None
             protocol.update(context_window=window, proxy_context_termination_cap=window,
-                            context_limit_action='submit', compaction_enabled=False, **guard_policy(),
+                            context_limit_action='submit', compaction_enabled=policy == CAPPED_CONTEXT_POLICY,
+                            **guard_policy(),
                             backend_file=backend_file, exact_headroom_output_cap=exact_output_cap,
                             backend_selection=('per-request endpoint file; one backend for tokenization and inference'
                                                if backend_file else 'fixed'))

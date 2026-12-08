@@ -56,7 +56,7 @@ import urllib.request
 from collections import Counter, defaultdict
 from pathlib import Path
 
-from .. import jsonl
+from .. import jsonl, runpack
 from . import autobudget
 from .durations import Durations, DEFAULT_TABLE
 from .lane import LANE_FRESH, atomic_json, pid_alive, read_json
@@ -75,10 +75,20 @@ GATE_TIMEOUT = 5.0
 # SCALE_TICKS ticks gets workers added, at most one batch per SCALE_COOLDOWN, never past its pending work.
 SCALE_TICKS = 4
 SCALE_COOLDOWN = 600.0
+# Growth only when slots bind (#578): a lane whose live workers have room (in flight + unspent credit below GROW_FULL
+# of their slots) can take any credit it gets, so more workers would only wait. The whole-budget shortfall (#451)
+# sizes a lane to its longest-first share of the budget, but with the budget full of long sessions credit arrives
+# only as slots free: m5dse-d768's AutomationBench grew 3-4 workers at a time that sat empty for 30 min (12-17% CPU).
+GROW_FULL = 0.9
 # Lazy first workers (#378, pi_eval run --lazy-workers): a run registers with no worker; until its first worker
 # submission it is ready for the start-up release and offers LAZY_PROBE_SLOTS of capacity, so at most that much
 # granted credit waits (counted as used) while its first workers start; its first grant submits them.
 LAZY_PROBE_SLOTS = 1
+# Front suites (#578, dispatch.json front_suites; init --front-suite): their pending attempts rank ahead of every other
+# suite's in the longest-first order (a tier above any prediction), longest-first among themselves. For long
+# single-turn suites whose table predictions are far too short for the model: Snowflake SFTs' HLE answers run to
+# their response budget, so HLE ran last and its last 80 generations held the m5dse-d512 server for hours (cut: 25%).
+FRONT_TIER = 1e9
 LAZY_RETRY_SEC = 300.0
 # ... and it reserves its first fleet's slots (worker.n x slots) in the global longest-first order, as eager first workers
 # did: with only the probe slot, the single-turn lanes (unbounded capacity) took the whole budget at launch and the Pi
@@ -125,11 +135,19 @@ class PiLane:
         self.name, self.suite, self.run = reg['name'], reg['suite'], Path(reg['run'])
         self.q = self.run / 'queue'
         self.cfg = read_json(self.run / 'config.json', {}) or {}
-        self.items = [(p[0], int(p[1])) for p in (ln.split() for ln in (self.q / 'items.txt').read_text().splitlines())
-                      if len(p) >= 2]
+        self.items = [(p[0], int(p[1])) for p in (ln.split() for ln in runpack.read_text(self.q / 'items.txt').splitlines())
+                      if len(p) >= 2]   # runpack: a lane whose run was packed (#706) still loads
         self.seen_done: set[str] = set()
         self.started: dict[str, float] = {}
         self.credit = int((read_json(self.control_path(), {}) or {}).get('max_starts') or 0)
+
+    def server_alive(self) -> bool:
+        """The run's serving registry answers (harbor_mswea.endpoint.alive: fresh endpoints.json). False when unknown."""
+        try:
+            from aa_evals.common.harbor_mswea import endpoint
+            return bool(endpoint.alive(self.cfg.get('model') or '')[0])
+        except Exception:
+            return False
 
     def _names(self, sub, suffix=''):
         try:
@@ -191,7 +209,9 @@ class PiLane:
                 for line in Path(j['submit_file']).read_text().splitlines():
                     if line.startswith('arguments'):
                         args = line.split('=', 1)[1].split()
-                        snap = Path(args[0].split('/aa_evals/', 1)[0]).name
+                        # <code>/aa_evals/common/pi_eval/worker_job.sh: the last /aa_evals/ (a code snapshot under
+                        # /fast/<user>/aa_evals/runs_fallback/code/ has two; the first read every snapshot as <user>)
+                        snap = Path(args[0].rsplit('/aa_evals/', 1)[0]).name
                         slots = int(args[-1])
             except (OSError, KeyError, ValueError, IndexError):
                 pass
@@ -202,6 +222,12 @@ class PiLane:
         return self.run / 'control.json'
 
     def snapshot(self, now: float) -> dict:
+        if runpack.is_packed(self.run):   # finished and packed (#706): its queue is in _packed.zip; nothing to grant
+            return {'in_flight': 0, 'starts': 0, 'dead': False, 'pending': [], 'n_pending': 0, 'capacity': 0,
+                    'ready': False, 'paused': False, 'idle_exited': False, 'revivable': False, 'lazy': False,
+                    'lazy_reserve': 0, 'stopped': True, 'work_left': 0, 'gate_paused': False, 'gate_partial': False,
+                    'worker_capacity': 0, 'reason': 'packed (finished, #706)', 'draining_workers': 0,
+                    'drained_in_flight': 0, 'done': True, 'running': {}, 'events': [], 'finished': []}
         claims, done, retry = self._names('claims'), self._names('done', '.json'), self._names('retry', '.json')
         active = claims - done
         # queue_state.claim's order (#545): lowest attempt, then retry index, then the queue's own order (a set's
@@ -217,7 +243,7 @@ class PiLane:
         # eval_q35 drain: 'drain <sha> ...' stops only the workers on those code snapshots; anything else stops all
         stopped = stop is not None and stop[:1] != ['drain']
         drained = [c[:12] for c in stop[1:]] if stop and stop[:1] == ['drain'] else []
-        cap, newest, n_drained, last_exit, n_left = 0, None, 0, None, 0
+        cap, newest, n_drained, last_exit, n_left, drained_keys, n_gone = 0, None, 0, None, 0, set(), 0
         jobs = self.worker_jobs()
         for p in (self.run / 'workers').glob('*.json') if (self.run / 'workers').exists() else []:
             w = read_json(p, {}) or {}
@@ -226,14 +252,21 @@ class PiLane:
                 newest, last_exit = hb, w.get('exited')
             if w.get('exited') in ('idle-no-credit', 'no-claimable'):
                 n_left += 1   # left on its own (#378 idle exit, or eval_q35's no-claimable exit under packing)
+            elif w.get('exited') == 'endpoint-gone':
+                n_gone += 1   # left because its server was gone: counts as left on its own only once it is back
             if w.get('exited'):
                 continue   # a worker that left (#378 idle exit) has no slots, however fresh its last heartbeat
             if hb and now - hb < HEARTBEAT_FRESH:
                 snap, slots = jobs.get(p.name.split('.', 1)[0], (None, self.default_slots))
                 if snap and any(snap.startswith(c) for c in drained):
                     n_drained += 1   # finishing its attempts, claims nothing: no capacity
+                    # its sessions still in flight (active claims only: a heartbeat can still list a key that just
+                    # finished, or a reaped zombie's old claim; a set: never counted twice): not the live workers' slots
+                    drained_keys |= set(w.get('running') or []) & active
                 else:
                     cap += slots
+        if n_gone and self.server_alive():   # (ab-decouple 11-28) regrow an endpoint-gone lane only with a live server
+            n_left += n_gone
         # no worker heartbeat for DEAD_SEC (stopped, abandoned or evicted run): its claims and unspent credit no
         # longer hold server slots. A run that never had a worker yet is not dead (nothing of it can be in flight).
         self.first_seen = getattr(self, 'first_seen', now)
@@ -289,7 +322,10 @@ class PiLane:
         if lazy:   # no worker yet: ready once registered; one probe slot so its first grant comes in priority order
             cap = max(cap, LAZY_PROBE_SLOTS)
         # the slots its first workers will bring, reserved at launch (decide(); LAZY_PROBE_SLOTS comment)
-        reserve = self.default_slots * max(1, int((self.cfg.get('worker') or {}).get('n') or 1)) if lazy else 0
+        n_first = max(1, int((self.cfg.get('worker') or {}).get('n') or 1))
+        if getattr(self, 'first_k', None):   # #578: a first fleet sized to its grant reserves only what it brings
+            n_first = min(n_first, self.first_k)
+        reserve = self.default_slots * n_first if lazy else 0
         return {'in_flight': 0 if dead else len(active), 'starts': len(claims), 'dead': dead,
                 'pending': [(k, parse_key(k)[0], 1) for k in pend], 'n_pending': len(pend),
                 'capacity': 0 if paused else cap, 'ready': cap > 0 or idle_exited, 'paused': paused,
@@ -310,6 +346,10 @@ class PiLane:
                            if idle_exited and not stopped else adm.get('reason')
                            or ('STOP_WORKERS' if stopped else None)),
                 'draining_workers': n_drained,
+                # sessions still running on drained workers: in flight (they hold server slots, the budget counts them)
+                # but not on the live workers' slots, so they do not use up the capacity of the snapshot that replaced
+                # them (11-25 mixs-full: 8 new slots vs 15 drained sessions = no grants, TB2.1 at 15 of 111)
+                'drained_in_flight': 0 if dead else len(drained_keys),
                 'done': not active and not pend, 'running': running, 'events': events, 'finished': finished}
 
     def write_control(self, credit: int, burst: int, why: str) -> None:
@@ -447,7 +487,8 @@ def decide(views: dict[str, dict], budget: int, gate_queued: int | None, now: fl
     [(scaled prediction, weight)] in the lane's start order, dead, withdrawable (pi: control.json is read raw),
     unspent_since (when its unspent credit last stopped being spent, or None).
     Returns (grants, withdrawals {lane: new credit}, info).
-    - used = in flight + unspent credit; a dead lane counts 0.
+    - used = in flight + unspent credit; a dead lane counts 0. A lane's room = capacity - (used - drained_in_flight):
+      sessions on drained workers (STOP_WORKERS drain) count against the budget, not against the live workers' slots.
     - Gate back-off: while the serving gate holds >= hold_min new conversations (gate_queued; None = no gate), nobody
       gets new credit, so the gate drains and the Pi lanes it paused resume.
     - Reservation: a lane paused only by the gate keeps its workers' slots as capacity, so it takes credit in global
@@ -487,7 +528,8 @@ def decide(views: dict[str, dict], budget: int, gate_queued: int | None, now: fl
         # a lane whose reservation was withdrawn gets no new one until it starts something or its gate clears
         if lane_kind(v) == 'pi' and (n in withdraw or v.get('withdrawn')):
             cap = v['capacity'] if not v.get('gate_paused') else 0
-        room[n] = max(0, cap - used[n])
+        # drained workers' sessions use budget (used) but none of the live workers' capacity (`drained_in_flight`)
+        room[n] = max(0, cap - (used[n] - min(int(v.get('drained_in_flight') or 0), v['in_flight'])))
         caps[n] = cap
         q, skip = [], out   # the first `out` units are already covered by credit
         for pred, w in v['pending']:
@@ -533,13 +575,17 @@ def decide(views: dict[str, dict], budget: int, gate_queued: int | None, now: fl
     # that wait the tail out, review). Only lanes with live workers: their new workers get slots as the single-turn
     # items they outrank finish; a lane whose workers all left (idle exit) grows back gradually through its virtual
     # shortfall below, or it would refill workers that leave again.
+    # Since #578 grow_workers acts on this only once the lane's live workers are GROW_FULL: a lane with free slots takes
+    # freed slots as they come, so growing it ahead of them only added waiting workers (m5dse-d768 AutomationBench).
     if scal and released and not gate_hold:
         q_all, room4 = {}, {}
         for n, v in views.items():
             pend = list(v['pending'][:max(budget, 1)])
             head = math.inf if lane_kind(v) == 'pi' else (pend[0][0] if pend else 0.0)
             q_all[n] = [] if v['dead'] and n not in scal else [(head, 1)] * (0 if v['dead'] else v['in_flight']) + pend
-            room4[n] = 10 ** 6 if n in scal else max(caps[n], used[n])
+            # a draining lane's real limit is its live slots plus the sessions on drained workers (decide's room)
+            room4[n] = 10 ** 6 if n in scal else max(caps[n] + min(int(v.get('drained_in_flight') or 0), v['in_flight']),
+                                                     used[n])
         ideal = allocate(budget, room4, q_all, idle=True)
         for n in scal:
             v = views[n]
@@ -670,8 +716,9 @@ class Dispatcher:
         return None
 
     def gate_queued(self) -> int | None:
-        """New conversations the model's admission gate holds: the minimum over replicas (registry gate_status_urls).
-        None: no gate (registry without gate_status_urls), --gate-backoff off, or no replica answered."""
+        """New conversations the model's admission gate holds beyond its admission room (gate_wait.waiting_new): the
+        minimum over replicas (registry gate_status_urls). None: no gate (registry without gate_status_urls),
+        --gate-backoff off, or no replica answered."""
         if self.cfg.get('gate_backoff', 'queued_new') == 'off':
             return None
         name = self.registry()
@@ -680,13 +727,15 @@ class Dispatcher:
         urls = (read_json(self.registry_root() / name / 'endpoints.json', {}) or {}).get('gate_status_urls') or []
         if not urls:
             return None
+        from aa_evals.qwenserve.gate_wait import waiting_new
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         held = []
         for u in urls:
             try:
                 with opener.open(u, timeout=GATE_TIMEOUT) as r:
-                    held.append(int(json.load(r).get('queued_new') or 0))
-            except (OSError, ValueError, TypeError):
+                    # only what waits beyond the replica's admission room (gate_wait): a replica with room is not held
+                    held.append(waiting_new(json.load(r)))
+            except (OSError, ValueError, TypeError, AttributeError):
                 continue
         # back off only when every replica holds: one holding replica must not stop credit for the others
         return min(held) if held else None
@@ -835,7 +884,8 @@ class Dispatcher:
                     and not s.get('gate_paused')):
                 # a launch reservation past the start-up grace: no more credit than its live workers can spend
                 first = lane.first_submitted()
-                cap = s['starts'] + max(0, int(s.get('worker_capacity', s['capacity']) or 0) - s['in_flight'])
+                cap = s['starts'] + max(0, int(s.get('worker_capacity', s['capacity']) or 0)
+                                        - (s['in_flight'] - int(s.get('drained_in_flight') or 0)))
                 if first is not None and now - first > float(self.cfg.get('ready_timeout') or READY_TIMEOUT) \
                         and lane.credit > max(s['starts'], cap):
                     c = max(s['starts'], cap)
@@ -887,6 +937,7 @@ class Dispatcher:
                 self.released = True
                 log(self.d, f'released: {len(ready)} lane(s) ready of {len(snaps)} (expected {expect})')
         views = {}
+        front = set(self.cfg.get('front_suites') or [])   # absent in older dirs: none
         for n, s in snaps.items():
             lane = self.lanes[n]
             f = self.current.get(lane.suite, self.current['*'])
@@ -894,13 +945,15 @@ class Dispatcher:
                         'capacity': s['capacity'], 'gate_paused': s.get('gate_paused', False), 'kind': lane.kind,
                         'gate_partial': s.get('gate_partial', False), 'shrinkable': s.get('shrinkable', False),
                         'worker_capacity': s.get('worker_capacity', s['capacity']), 'dead': s['dead'],
+                        'drained_in_flight': int(s.get('drained_in_flight') or 0),
                         'withdrawable': lane.kind == 'pi', 'unspent_since': getattr(lane, 'unspent_since', None),
                         'withdrawn': getattr(lane, 'withdrawn', False), 'reserved': getattr(lane, 'reserved', False),
                         'scalable': lane.kind == 'pi' and bool(self.cfg.get('pi_autoscale')) and not s['paused']
                         and lane.stop_words() is None and not (self.d / 'lanes' / n / 'NO_HOLD').exists(),
                         'idle_exited': bool(s.get('idle_exited')),
                         'revivable': bool(s.get('revivable')), 'lazy_reserve': int(s.get('lazy_reserve') or 0),
-                        'pending': [(self.dur.predict(lane.suite, item) * f, w) for _, item, w in s['pending']]}
+                        'pending': [(self.dur.predict(lane.suite, item) * f + (FRONT_TIER if lane.suite in front else 0), w)
+                                    for _, item, w in s['pending']]}
         gq = self.gate_queued()
         grants, withdraw, info = decide(views, eff, gq, now, self.released, int(self.cfg.get('gate_hold_min') or 1),
                                         float(self.cfg.get('reserve_sec') or RESERVE_SEC),
@@ -999,8 +1052,13 @@ class Dispatcher:
         return state
 
     def first_workers(self, snaps: dict, grants: dict, now: float) -> None:
-        """Lazy lanes (pi_eval --lazy-workers): submit a run's first workers (its configured worker.n: --workers, or
-        launch-small) once it holds credit, in a background thread; retried after LAZY_RETRY_SEC if it fails."""
+        """Lazy lanes (pi_eval --lazy-workers): submit a run's first workers once it holds credit, in a background
+        thread; retried after LAZY_RETRY_SEC if it fails. With pi_autoscale the fleet is sized to the credit it holds
+        then (#578): ceil(unspent credit / slots) workers, at least one, at most its configured worker.n (--workers, or
+        launch-small), so a lane whose first grant is small (AutomationBench at an SFT eval's launch: 2 credits, 6 x 24
+        slots configured) does not start a fleet that idles until the never-claimed idle exit (~3 idle periods); growth
+        adds workers once the lane is slot-bound, and while the submission runs the lane reserves only that fleet's
+        slots (PiLane.first_k), so later credit cannot outgrow it. Without pi_autoscale (no growth) it is worker.n."""
         import threading
         for n, s in snaps.items():
             lane = self.lanes[n]
@@ -1010,14 +1068,18 @@ class Dispatcher:
                 continue
             if getattr(lane, 'first_submitting', False) or now - getattr(lane, 'lazy_tried', 0) < LAZY_RETRY_SEC:
                 continue   # a submission still in flight (a slow schedd) never starts a second first fleet
-            lane.lazy_tried, lane.first_submitting = now, True
-            threading.Thread(target=self._first_one, args=(n, lane), daemon=True).start()
+            k = max(1, int((lane.cfg.get('worker') or {}).get('n') or 1))
+            if self.cfg.get('pi_autoscale'):
+                k = max(1, min(k, math.ceil(max(0, lane.credit - s['starts']) / max(1, lane.default_slots))))
+            lane.lazy_tried, lane.first_submitting, lane.first_k = now, True, k
+            threading.Thread(target=self._first_one, args=(n, lane, k), daemon=True).start()
 
-    def _first_one(self, n, lane) -> None:
+    def _first_one(self, n, lane, k: int | None = None) -> None:
         try:
             from aa_evals.common.pi_eval.run import submit_workers
             cfg = read_json(lane.run / 'config.json', {}) or {}
-            k = max(1, int((cfg.get('worker') or {}).get('n') or 1))
+            if k is None:
+                k = max(1, int((cfg.get('worker') or {}).get('n') or 1))
             cluster = submit_workers(lane.run, cfg, k)
             log(self.d, f'lane {n}: first credit: submitted its first {k} worker(s) x {lane.default_slots} slots '
                         f'(lazy workers; cluster {cluster})')
@@ -1033,7 +1095,8 @@ class Dispatcher:
         submission is recorded (RUN/jobs.json older than 2 ticks): runs made with --no-submit, or still submitting,
         are left alone. Added workers stay until their lane's queue is fully claimed (eval_q35 idle exit), or, with
         pi_idle_exit_sec (#378), until they sit idle that long with no start credit; growth is capped at the budget per
-        lane. An idle-exited lane has no capacity, so the credit it would take shows as shortfall and it grows back."""
+        lane. An idle-exited lane has no capacity, so the credit it would take shows as shortfall and it grows back.
+        A lane whose live workers still have room (GROW_FULL) does not grow (#578)."""
         import threading
         tick = float(self.cfg.get('tick_sec') or TICK_SEC)
         for n, s in snaps.items():
@@ -1041,6 +1104,10 @@ class Dispatcher:
             if lane.kind != 'pi':
                 continue
             short = int(shortfall.get(n) or 0)
+            cap = int(s.get('capacity') or 0)
+            held = int(s.get('in_flight') or 0) + int(outstanding.get(n) or 0) + int(grants.get(n) or 0)
+            if cap > 0 and not (s.get('idle_exited') or s.get('revivable') or s['dead']) and held < GROW_FULL * cap:
+                short = 0   # its live workers have room: growth would only add waiting workers (GROW_FULL comment)
             lane.short_ticks = getattr(lane, 'short_ticks', 0) + 1 if short > 0 else 0
             if short <= 0 or lane.short_ticks < SCALE_TICKS or getattr(lane, 'growing', False):
                 continue
@@ -1252,6 +1319,7 @@ def cmd_init(a) -> None:
            'max_num_seqs': a.max_num_seqs,
            'lazy_workers': a.lazy_workers,   # new pi runs default to lazy first workers; absent in older dirs: eager
            'release_server_after': a.release_server_after,
+           'front_suites': list(a.front_suite or []),   # #578; absent in older dirs: none
            # the registry root this run reads ({} = production), for the dispatcher's own reads and release
            'serving_env': serving.forwarded()}
     atomic_json(d / 'dispatch.json', cfg)
@@ -1395,6 +1463,9 @@ def main(argv=None) -> None:
     p.add_argument('--reserve-sec', type=float, default=RESERVE_SEC,
                    help='pi credit unspent this long with the gate clear is withdrawn')
     p.add_argument('--ready-timeout', type=float, default=READY_TIMEOUT)
+    p.add_argument('--front-suite', action='append', default=[],
+                   help='suite whose pending attempts rank ahead of all others (repeatable; #578: long single-turn '
+                        'suites such as HLE start early instead of forming the tail)')
     p.add_argument('--release-server-after', type=float, default=0.0,
                    help='release the model server (registry job) this many s after every lane is done and idle '
                         '(#378; 0 = never). Use 600 when the server is this run\'s own, never for a shared one')

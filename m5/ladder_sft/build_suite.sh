@@ -8,7 +8,7 @@ cd /data/aai/m5/ladder/sft
 export PYTHONDONTWRITEBYTECODE=1 PYTHONNOUSERSITE=1 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
 case $SUITE in
   omniscience|gdppdf|hle|scicode) T2=t2_flat; FIN=fin_flat;;
-  automationbench|gdpval|critpt|tbsci_lite) T2=t2_pi; FIN=fin_pi;;
+  gdpval|critpt|tbsci_lite) T2=t2_pi; FIN=fin_pi;;
   tb) T2=; FIN=fin_pi;;
   *) echo "bad suite $SUITE"; exit 1;;
 esac

@@ -117,3 +117,37 @@ def test_owner_override_rejects_foreign_task_and_nonprivate_path(tmp_path):
         with pytest.raises(ValueError,match='restricted'):
             asyncio.run(M.upload_config(agent,env,upload,content='',remote_path=path,filename='models.json'))
         upload.assert_not_awaited();agent.exec_as_agent.assert_not_awaited()
+
+
+def test_any_task_route_needs_env_opt_in(tmp_path, monkeypatch):
+    agent, env, _ = setup(tmp_path, monkeypatch, task='instance_gravitational__teleport-x')
+    monkeypatch.delenv('PI_MUSL_COMPAT', raising=False)
+    with pytest.raises(ValueError):
+        asyncio.run(M.install(agent, env, any_task=True))
+    env.upload_file.assert_not_awaited()
+    monkeypatch.setenv('PI_MUSL_COMPAT', '1')
+    asyncio.run(M.install(agent, env, any_task=True))
+    record = json.loads((agent.logs_dir / 'pi-runtime-compat.json').read_text())
+    assert record['adapter'] == 'PI_MUSL_COMPAT' and record['task'] == 'instance_gravitational__teleport-x'
+    assert record['status'] == 'ready' and record['sha256'] == M.COMPAT_SHA256
+
+
+@pytest.mark.parametrize('opt_in,platform,routed', [('1', 'x86_64-musl', True), ('1', 'x86_64', False),
+                                                    (None, 'x86_64-musl', False)])
+def test_cont16k_install_routes_musl_only_under_opt_in(monkeypatch, opt_in, platform, routed):
+    if opt_in:
+        monkeypatch.setenv('PI_MUSL_COMPAT', opt_in)
+    else:
+        monkeypatch.delenv('PI_MUSL_COMPAT', raising=False)
+    monkeypatch.setattr(H, '_sandbox_platform', AsyncMock(return_value=platform))
+    musl = AsyncMock()
+    monkeypatch.setattr(M, 'install', musl)
+    parent = AsyncMock()
+    monkeypatch.setattr(H.PiCached, 'install', parent)
+    agent = object.__new__(H.PiCont16kCached)
+    env = SimpleNamespace(environment_name='t')
+    asyncio.run(H.PiCont16kCached.install(agent, env))
+    assert musl.await_count == (1 if routed else 0)
+    assert parent.await_count == (0 if routed else 1)
+    if routed:
+        assert musl.call_args.kwargs == {'any_task': True}

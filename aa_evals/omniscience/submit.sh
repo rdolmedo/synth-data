@@ -26,7 +26,7 @@ mkdir -p "$CODE/aa_evals" "$RUN_DIR/logs"
 cp "$REPO/aa_evals/__init__.py" "$CODE/aa_evals/"
 rsync -a --exclude __pycache__ "$REPO/aa_evals/omniscience" "$REPO/aa_evals/judges" "$REPO/aa_evals/tracejudge" "$CODE/aa_evals/"
 mkdir -p "$CODE/aa_evals/common"
-cp "$REPO/aa_evals/common/__init__.py" "$REPO/aa_evals/common/protocol.py" "$REPO/aa_evals/common/condor_cost.py" "$REPO/aa_evals/common/serving.py" "$REPO/aa_evals/common/aai_open.py" "$CODE/aa_evals/common/"
+cp "$REPO/aa_evals/common/__init__.py" "$REPO/aa_evals/common/protocol.py" "$REPO/aa_evals/common/condor_cost.py" "$REPO/aa_evals/common/serving.py" "$REPO/aa_evals/common/aai_open.py" "$REPO/aa_evals/common/runpack.py" "$CODE/aa_evals/common/"
 rsync -a --exclude __pycache__ --exclude 'test_*' "$REPO/aa_evals/common/dispatch" "$CODE/aa_evals/common/"   # --dispatch (#344)
 # run.py imports tb_agents' response budget for every item (budget or not)
 rsync -a --exclude __pycache__ --exclude 'test_*' --include '*/' --include '*.py' --exclude '*' "$REPO/tb_agents" "$CODE/"
@@ -34,11 +34,12 @@ rsync -a --exclude __pycache__ --exclude 'test_*' --include '*/' --include '*.py
 REQ=$("$PYTHON" -I -c "import importlib.util as u; s = u.spec_from_file_location('cc', '$CODE/aa_evals/common/condor_cost.py'); m = u.module_from_spec(s); s.loader.exec_module(m); print(' && '.join(f'(TARGET.UtsnameNodename != \"{n}\")' for n in m.bad_nodes()))")
 [ -n "$REQ" ] || { echo "could not read bad_nodes() from $CODE/aa_evals/common/condor_cost.py" >&2; exit 1; }
 SHA=$(git -C "$REPO" rev-parse HEAD)
-DIRTY=$([ -n "$(git -C "$REPO" status --porcelain -- aa_evals/omniscience aa_evals/judges aa_evals/tracejudge aa_evals/common/protocol.py aa_evals/common/serving.py aa_evals/common/aai_open.py tb_agents)" ] && echo true || echo false)
+DIRTY=$([ -n "$(git -C "$REPO" status --porcelain -- aa_evals/omniscience aa_evals/judges aa_evals/tracejudge aa_evals/common/protocol.py aa_evals/common/serving.py aa_evals/common/aai_open.py aa_evals/common/runpack.py tb_agents)" ] && echo true || echo false)
 printf '{"sha": "%s", "dirty": %s, "source": "%s", "frozen": "%s"}\n' "$SHA" "$DIRTY" "$REPO" "$CODE" > "$CODE/GIT_SHA"
 
 NEED_OPENAI=0
-for a in "$@"; do case $a in openai:*) NEED_OPENAI=1;; esac; done
+CPUS=1   # a lane (--dispatch) generation client: 2 (#604); grade-only and stand-alone runs keep 1
+for a in "$@"; do case $a in openai:*) NEED_OPENAI=1;; --dispatch) CPUS=2;; esac; done
 
 cat > "$CODE/job.sh" <<EOF
 #!/bin/bash
@@ -76,7 +77,7 @@ initialdir = $CODE
 output = $RUN_DIR/logs/job.\$(Cluster).out
 error = $RUN_DIR/logs/job.\$(Cluster).err
 log = $RUN_DIR/logs/job.condor.log
-request_cpus = 1
+request_cpus = $CPUS
 request_memory = 4096
 request_disk = 2G
 +JobBatchName = "aa-omniscience-$RUN_ID"

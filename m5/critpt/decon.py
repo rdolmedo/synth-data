@@ -58,7 +58,7 @@ RUBRIC = (HERE / 'rubric_reuse_critpt.md').read_text()
 MIXTURE = Path('/data/aai/m5/ladder/sft/data/m5l-full/sequences.csv')
 GEN = [Path('/data/aai/m5/critpt/gen/pilot/problems.jsonl'), Path('/data/aai/m5/critpt/gen/prod1/problems.jsonl')]
 EXPORT = Path('/data/aai/m5/critpt/export/final/cut')
-EMBED_MODEL = '/data/aai/models/bge-small-en-v1.5'   # local copy (hub downloads hang on Lustre locks)
+EMBED_MODEL = '/data/aai/m5/hle/models/bge-small-en-v1.5'   # local copy (hub downloads hang on Lustre locks; /data/aai/models/ copy is gone)
 SIGNALS = ('full', 'ask', 'embed')       # windowed signals (top-K per test challenge)
 K0, KMAX = 50, 200
 FLOOR_Q = 75                             # per-candidate top-1 floor: this percentile of the K-th window scores
@@ -92,11 +92,18 @@ def read_jsonl(path):
     return out
 
 
-def tests():
+def tests(extra=''):
+    """The 70 challenges, plus test-derived variants (--extra-tests: e.g. the CritPt-easy items, rows with item_id,
+    description, code_template; ids 'easy:<item_id>'), all on the test side."""
     sys.path.insert(0, str(REPO))
     from aa_evals.critpt import data
-    return {p.problem_id: {'id': p.problem_id, 'description': p.description, 'code_template': p.code_template}
-            for p in data.load_problems()}
+    out = {p.problem_id: {'id': p.problem_id, 'description': p.description, 'code_template': p.code_template}
+           for p in data.load_problems()}
+    for f in (extra.split(',') if extra else []):
+        for r in read_jsonl(f):
+            i = f"easy:{r['item_id']}"
+            out[i] = {'id': i, 'description': r['description'], 'code_template': r['code_template']}
+    return out
 
 
 def example():
@@ -195,9 +202,10 @@ def retrieve(a):
     W = Path(a.work)
     W.mkdir(parents=True, exist_ok=True)
     t0 = time.time()
-    T = tests()
+    T = tests(a.extra_tests)
+    write_json(W / 'tests.json', T)   # the test side this work dir judges against (judge reads it back)
     tids = list(T)
-    want = mixture_ids(Path(a.mixture))
+    want = ({l.strip() for l in open(a.candidates) if l.strip()} if a.candidates else mixture_ids(Path(a.mixture)))
     cands = {}
     for g in a.gen.split(','):
         for p in read_jsonl(g):
@@ -356,7 +364,7 @@ async def judge_run(a):
             self.cap = a.concurrency
 
     W = Path(a.work)
-    T = tests()
+    T = json.loads((W / 'tests.json').read_text()) if (W / 'tests.json').exists() else tests()
     cands = json.loads((W / 'cands.json').read_text())
     pairs = read_jsonl(W / 'pairs.jsonl')
     done = {(v['test'], v['cand'], v['sample']) for v in read_jsonl(W / 'verdicts.jsonl')}
@@ -534,6 +542,9 @@ def main():
     ap.add_argument('stage', choices=['retrieve', 'judge', 'finalize'])
     ap.add_argument('--work', required=True)
     ap.add_argument('--mixture', default=str(MIXTURE))
+    ap.add_argument('--candidates', default='', help='problem ids to check (one per line) instead of the mixture\'s')
+    ap.add_argument('--extra-tests', default='', help='test-derived items on the test side (jsonl, comma list; e.g. '
+                    'the CritPt-easy set_v1 items.jsonl)')
     ap.add_argument('--gen', default=','.join(map(str, GEN)))
     ap.add_argument('--export', default=str(EXPORT), help="the export cut ('' skips the trace checks)")
     ap.add_argument('--controls', default=None, help='positive controls jsonl (test-derived; kept off the repo)')

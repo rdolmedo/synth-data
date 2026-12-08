@@ -856,6 +856,64 @@ class WorkerCheapBid(unittest.TestCase):
             self.assertEqual(rebids, [('10.0', 40)], 'only the cheap worker that waited 600 s')
 
 
+class WorkerMissingFromSnapshot(unittest.TestCase):
+    """ev2-deepswe 12-05: a running worker missing from one queue snapshot was taken as ended, and a second job was
+    submitted on its index. Now a direct query must confirm it left the queue first."""
+
+    def run_tick(self, direct, heartbeat=None):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            c = object.__new__(controller_module.Controller)
+            c.c = mock.Mock(config={'workers': {'bid': 40}}, id='t')
+            c.c.root_for = lambda kind: Path(d)
+            c.ops = Path(d)
+            c.s = {'items': {'u1': {'id': 'u1', 'kind': 'eval', 'status': 'active', 'worker': 0, 'backend': 'b0'}},
+                   'retired_workers': []}
+            c._heartbeats = {0: heartbeat} if heartbeat else {}
+            receipt = {'job_id': '10.0', 'role': 'worker', 'index': 0, 'time': time.time() - 600, 'generation': 0}
+            submitted = []
+            with mock.patch.object(condor, 'latest', lambda campaign, role, i: receipt), \
+                    mock.patch.object(condor, 'receipts', lambda campaign: [receipt]), \
+                    mock.patch.object(condor, 'query', direct), \
+                    mock.patch.object(condor, 'worker_fill', lambda *a, **k: {}), \
+                    mock.patch.object(condor, 'submit_worker',
+                                      lambda campaign, index, gen, shape, cheap=True, avoid=(): submitted.append((index, gen))):
+                c.ensure_workers({}, 1)   # the tick's snapshot does not list 10.0
+            lost = read(Path(d) / 'raw' / 'u1' / 'worker-result.json')
+            return submitted, lost, c.c.log.call_args_list
+
+    def test_a_queued_worker_missing_from_the_snapshot_is_not_replaced(self):
+        submitted, lost, logs = self.run_tick(lambda ids: {'10.0': {'JobStatus': 2}})
+        self.assertEqual(submitted, [], 'no second job on a live worker\'s index')
+        self.assertIsNone(lost, 'its attempts keep running')
+        self.assertIn('not replaced', str(logs))
+
+    def test_a_worker_that_left_the_queue_is_replaced_and_its_attempts_settled(self):
+        for ads in ({}, {'10.0': {'JobStatus': 4}}):
+            submitted, lost, _ = self.run_tick(lambda ids, ads=ads: ads)
+            self.assertEqual(submitted, [(0, 1)])
+            self.assertEqual(lost['infrastructure_failure'], 'OwnedWorkerLost')
+
+    def test_a_fresh_heartbeat_from_the_job_wins_over_the_queue(self):
+        """ev2-deepswe (#751 review): local evidence, free, and it holds if condor_q ever answers partially."""
+        def never(ids):
+            raise AssertionError('no query needed')
+        submitted, lost, _ = self.run_tick(never, heartbeat={'job_id': '10.0', 'updated_at': time.time() - 20})
+        self.assertEqual((submitted, lost), ([], None))
+        # a stale heartbeat, or one from another job, is no evidence: the direct query decides
+        for hb in ({'job_id': '10.0', 'updated_at': time.time() - 300}, {'job_id': '9.0', 'updated_at': time.time()}):
+            submitted, lost, _ = self.run_tick(lambda ids: {}, heartbeat=hb)
+            self.assertEqual(submitted, [(0, 1)])
+
+    def test_a_failed_direct_query_leaves_the_worker_alone(self):
+        def broken(ids):
+            raise RuntimeError('schedd timeout')
+        submitted, lost, logs = self.run_tick(broken)
+        self.assertEqual(submitted, [])
+        self.assertIsNone(lost)
+        self.assertIn('left for a later tick', str(logs))
+
+
 class CheapCapacity(unittest.TestCase):
     """#242: count the CPU-only jobs that fit on cheap nodes before submitting, and split the bids by it."""
 

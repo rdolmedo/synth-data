@@ -27,8 +27,10 @@ from pathlib import Path
 
 from . import safeio
 from aa_evals.common.pi_eval import control
+from tbshared import runpack   # finished runs may be packed (#706)
 
-ALLOC = Path('/opt/aai/m5-coord/alloc.json')
+# M5_ALLOC: a later campaign's own alloc.json (same schema), e.g. sft-synth (2026-11-25); default the M5 coordinator's
+ALLOC = Path(os.environ.get('M5_ALLOC', '/opt/aai/m5-coord/alloc.json'))
 RUNS = Path('/data/aai/m5/critpt/runs/m5_critpt')
 BUNDLES = Path('/data/aai/m5/critpt/bundles')
 STATE = Path('/data/aai/m5/critpt/stream/state.json')
@@ -83,14 +85,15 @@ _SEEN: dict[str, tuple[int, int]] = {}   # outcome path -> (tokens if submitted 
 
 
 def kept_tokens(runs: list[Path]) -> tuple[int, int, int]:
-    """-> (sum of max_context_tokens over submitted traces, n submitted, n finished). Outcomes are read once."""
+    """-> (sum of max_context_tokens over submitted traces, n submitted, n finished). Outcomes are read once (a packed
+    run's from its zip, #706: the same paths)."""
     for run in runs:
-        for o in (run / 'attempts').glob('*/outcome.json'):
+        for o in runpack.RunTree(run).glob('attempts/*/outcome.json'):
             k = str(o)
             if k in _SEEN:
                 continue
             try:
-                r = json.loads(o.read_text())
+                r = json.loads(runpack.read_bytes(o))
             except (OSError, ValueError):
                 continue
             ok = not r.get('infrastructure_failure') and (r.get('score') or 0) >= 1
@@ -216,6 +219,9 @@ def tick(a, st: dict):
     engines = serving_engines(alloc)
     runs = sorted((p for p in RUNS.glob('m5c-prod-b*-e*') if (p / 'queue' / 'items.txt').exists()),
                   key=lambda p: (batch_no(p.name), p.name))
+    # packed runs (finished: on_finish packs them, #706) have no loose queue/: nothing to steer and not listed in the
+    # state's runs, but their traces count toward the kept tokens and their batch numbers stay taken
+    packed = [p for p in RUNS.glob('m5c-prod-b*-e*') if p not in runs and runpack.is_packed(p)]
     wcounts = worker_counts()
     rs = [run_state(p, wcounts) for p in runs]
     # caps per engine, oldest batch first
@@ -271,7 +277,7 @@ def tick(a, st: dict):
                 r = max(cand, key=lambda x: (x['active'] == 0, backlog[x['engine']], x['pending']))
                 move_orphans(r, engines, backlog, cap, a.dry_run,
                              why=f'rebalance ({r["engine"]} backlog {backlog[r["engine"]]} vs min {lo})')
-    tok, sub, fin = kept_tokens(runs)
+    tok, sub, fin = kept_tokens(runs + packed)
     active = sum(r['active'] for r in rs)
     rate = tok / sub if sub else 37000
     share = sub / fin if fin else 0.87
@@ -301,7 +307,7 @@ def tick(a, st: dict):
     pending = sum(r['pending'] for r in rs if not r['stopped'])   # a stopped run's leftovers were moved
     # a new batch when the queues run low, or at once for the last problems once generation has ended
     if not st.get('target_reached') and engines and (pending < cap * len(engines) or not gen_alive):
-        nb = max([batch_no(r['run']) for r in rs] + [0]) + 1
+        nb = max([batch_no(r['run']) for r in rs] + [batch_no(p.name) for p in packed] + [0]) + 1
         data = (Path(a.gen) / 'problems.jsonl').read_bytes()
         ids = {json.loads(x)['problem_id'] for x in data[:data.rfind(b'\n') + 1].splitlines()}
         unbundled = len(ids - bundled_ids())

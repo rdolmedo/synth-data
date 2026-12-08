@@ -61,7 +61,8 @@ python -m aa_evals.common.dispatch.dispatcher report $DIR --out attempts.jsonl  
 - **Lazy first workers** (#378; default for new dispatch dirs, `--no-lazy-workers` to opt out): the run registers with no worker job. The
   dispatcher counts it ready for the start-up release and reserves its first fleet's slots (`--workers` x slots,
   default launch-small) in longest-first order, as eager first workers did: the granted credit is held unspent while
-  the workers start, and the first grant submits them. With only a probe slot (#511 as merged) the single-turn lanes
+  the workers start, and the first grant submits them (with pi_autoscale, only what that grant needs: ceil(credit / slots)
+  workers, at most `--workers`; the reserve then shrinks to that fleet, and growth adds the rest, #578). With only a probe slot (#511 as merged) the single-turn lanes
   took the whole budget at launch (val-sb10b 11-18: SciCode 251/256, TB2.1/GDPval/AB 1 each). Once its first
   submission is older than `ready_timeout` (the start-up grace eager lanes had), its credit is capped at its starts +
   its live workers' free slots, so workers that never start, or a fleet that starts in part, hold nothing (read from

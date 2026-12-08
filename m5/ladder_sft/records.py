@@ -26,22 +26,35 @@ import argparse
 import collections
 import concurrent.futures
 import copy
-import glob
 import json
 from pathlib import Path
 import re
 import sys
-import tarfile
 
 L = Path('/data/aai/m5/ladder')
 CODE = Path('/data/aai/m5/validation/worktrees/W-v2-code')
 sys.path[:0] = [str(CODE)]
 from tb_agents import response_budget as B   # noqa: E402
 
+
+def _runpack():
+    """tbshared.runpack of this checkout (#706: attempts of packed runs read from their _packed.zip). CODE's older
+    tbshared/ comes first on sys.path, so the file is loaded by path."""
+    import importlib.util
+    path = Path(__file__).resolve().parents[2] / 'tbshared' / 'runpack.py'
+    spec = importlib.util.spec_from_file_location('m5_ladder_runpack', path)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod   # picklable for the process pools
+    spec.loader.exec_module(mod)
+    return mod
+
+
+runpack = _runpack()
+
 OUT = L / 'sft' / 'records'
 EOT = '<|eot_id|>'
 CLOSE = '\n</think>\n\n'
-PI = {'automationbench', 'gdpval', 'critpt', 'tbsci_lite', 'tb'}
+PI = {'gdpval', 'critpt', 'tbsci_lite', 'tb'}
 # Harbor scrubs the agent's sensitive env values from the trial dir ("[REDACTED]", harbor/trial/trial.py
 # _scrub_jobs_dir), but pi-cont16k/ (the wire log) sits outside it. pi_eval's only sensitive agent env value is the
 # local endpoint's dummy OPENAI_API_KEY; mirror the scrub, and drop a record if anything credential-like remains.
@@ -164,7 +177,7 @@ def fin_flat(suite, limit=0):
 
 # ---------------------------------------------------------------- Pi (wire)
 def read_wire(tar):
-    with tarfile.open(tar) as tf:
+    with runpack.open_tar(tar) as tf:
         names = [x for x in tf.getmembers() if x.name.endswith('pi-cont16k/response-budget-wire.jsonl')]
         if len(names) != 1:
             return None
@@ -269,7 +282,7 @@ def _t2_pi_one(job):
 def _t2_pi_one_(job):
     tar, suite = job
     att = Path(tar).parent
-    outcome = json.loads((att / 'outcome.json').read_text()) if (att / 'outcome.json').exists() else {}
+    outcome = json.loads(runpack.read_bytes(att / 'outcome.json')) if runpack.exists(att / 'outcome.json') else {}
     task = att.name.rsplit('__a', 1)[0]
     base = {'id': f'{suite}:t2/{att.parent.parent.name}/{att.name}', 'group': f'{suite}:{task}', 'arm': suite,
             'split': 'train', 'kind': 't2_pi'}
@@ -285,7 +298,7 @@ def _t2_pi_one_(job):
 
 
 def t2_pi(suite, workers, limit=0):
-    tars = sorted(glob.glob(str(L / 't2' / 'runs' / f'm5l_{suite}_t2' / '*' / 'attempts' / '*' / 'trial.tar.gz')))
+    tars = runpack.attempt_files([str(L / 't2' / 'runs' / f'm5l_{suite}_t2' / '*')])
     tars = tars[:limit] if limit else tars
     with concurrent.futures.ProcessPoolExecutor(workers) as pool:
         yield from pool.map(_t2_pi_one, [(t, suite) for t in tars], chunksize=8)
@@ -306,7 +319,7 @@ def _fin_pi_one_(job):
     task = att.name.rsplit('__a', 1)[0]
     index = json.loads(Path(index_path).read_text())
     src = json.loads(Path(index[task]).read_text())
-    outcome = json.loads((att / 'outcome.json').read_text()) if (att / 'outcome.json').exists() else {}
+    outcome = json.loads(runpack.read_bytes(att / 'outcome.json')) if runpack.exists(att / 'outcome.json') else {}
     base = {'id': src['id'] + ('#resample' if kind == 'fin_t2' else ''), 'group': src['group'], 'arm': suite,
             'split': 'train', 'kind': kind, 'replaces': src['id'], 'round': att.parent.parent.name}
     if outcome.get('infrastructure_failure'):
@@ -328,7 +341,7 @@ def fin_pi(suite, workers, limit=0, kind='fin_pi'):
         index_path = L / ('tb/finish/replay_index.json' if suite == 'tb' else f'finish/{suite}_replay_index.json')
     # round order (r2b = a split of r2, same round and seeds); retries in key order within a round
     rnd = lambda t: (int(re.match(r'r(\d+)', Path(t).parent.parent.parent.name).group(1)), Path(t).parent.name)
-    tars = sorted(glob.glob(str(runs / 'r*' / 'attempts' / '*' / 'trial.tar.gz')), key=rnd)
+    tars = sorted(runpack.attempt_files([str(runs / 'r*')]), key=rnd)
     tars = tars[:limit] if limit else tars
     best = {}
     with concurrent.futures.ProcessPoolExecutor(workers) as pool:

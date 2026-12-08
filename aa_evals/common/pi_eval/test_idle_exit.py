@@ -192,3 +192,85 @@ def test_leaving_worker_claims_nothing(tmp_path, monkeypatch):
     assert w.state.claim('w1', []) == 'k'
     w.leaving = True
     assert w.state.claim('w1', []) is None and calls == ['w1']
+
+
+def test_endpoint_gone(tmp_path):
+    # ab-decouple 11-28: a dispatcher lane outlived its released server with retries still queued; its workers polled
+    # for ~2 days (the idle exit needs the endpoint up, the no-claimable exit needs nothing claimable)
+    import time
+    w = make(tmp_path, max_starts=2, claims=['t1__a0__r0'])
+    w.down_since = None
+    assert w.endpoint_gone() is False                        # never down
+    w.ok, w.down_since = False, time.time() - 120
+    assert w.endpoint_gone() is False                        # down 2 min: a restart or a blip, stay
+    w.down_since = time.time() - W.ENDPOINT_GONE_SEC - 5
+    assert w.endpoint_gone() is True                         # down past the grace, nothing running: gone
+    w.running = {'t1__a0__r0': {}}
+    assert w.endpoint_gone() is False                        # an attempt still running: never leaves under it
+    w.running, w.ok = {}, True
+    assert w.endpoint_gone() is False                        # back up
+
+
+def test_main_marks_endpoint_gone(tmp_path, monkeypatch):
+    import time
+
+    async def nothing(self=None):
+        return None
+
+    w = make(tmp_path, max_starts=2, claims=['t1__a0__r0'])
+    w.idle_exited, w.idle_exit_sec, w.gone_exited = False, 600.0, False   # a dispatcher run (idle exit on)
+    w.ok, w.down_since = False, time.time() - W.ENDPOINT_GONE_SEC - 5
+
+    async def inner(self):   # eval_q35's loop: runs until something sets STOP
+        while not W.q35.STOP:
+            await asyncio.sleep(0.01)
+    monkeypatch.setattr(W.q35.Worker, 'main', inner)
+    monkeypatch.setattr(W.PiEvalWorker, 'refresh', lambda self: None)
+    monkeypatch.setattr(W.PiEvalWorker, 'keep_admission', nothing)
+    monkeypatch.setattr(W, 'GONE_EVERY', 0.01)
+    monkeypatch.setattr(W.q35, 'STOP', False)
+    asyncio.run(asyncio.wait_for(w.main(), 5))
+    assert w.gone_exited and json.loads((w.run / 'workers' / 'w1.json').read_text())['exited'] == 'endpoint-gone'
+    assert w.leaving   # it claims nothing more
+
+
+def test_endpoint_gone_leave_is_decided_under_the_claim_lock(tmp_path):
+    import time
+    w = make(tmp_path, max_starts=2, claims=['t1__a0__r0'])
+    w.ok, w.down_since = False, time.time() - W.ENDPOINT_GONE_SEC - 5
+    (w.run / 'queue' / 'claims' / 't1__a0__r0' / 'claim.json').write_text(json.dumps({'worker': 'w1'}))
+    assert w.try_leave_gone() is False and not w.leaving   # its own claim is being made / not yet running: stay
+    (w.run / 'queue' / 'claims' / 't1__a0__r0' / 'claim.json').write_text(json.dumps({'worker': 'w9'}))
+    (w.run / 'queue' / 'dispatch.lock').mkdir()
+    assert w.try_leave_gone() is False                     # another claim holds the lock: decide next round
+    (w.run / 'queue' / 'dispatch.lock').rmdir()
+    w.ok, w.down_since = True, None                        # the fresh refresh found the server back
+    assert w.try_leave_gone() is False and not w.leaving
+    w.ok, w.down_since = False, time.time() - W.ENDPOINT_GONE_SEC - 5
+    assert w.try_leave_gone() is True and w.leaving
+    assert not (w.run / 'queue' / 'dispatch.lock').exists()
+
+
+def test_no_endpoint_gone_exit_without_a_dispatcher(tmp_path, monkeypatch):
+    # a plain run.py run: nothing would grow workers back after a long outage, so they wait for the server
+    import time
+
+    async def nothing(self=None):
+        return None
+
+    w = make(tmp_path, max_starts=2, claims=['t1__a0__r0'])
+    w.idle_exited, w.idle_exit_sec, w.gone_exited = False, 0, False
+    w.ok, w.down_since = False, time.time() - W.ENDPOINT_GONE_SEC - 5
+    ticks = []
+
+    async def inner(self):
+        for _ in range(20):
+            ticks.append(1)
+            await asyncio.sleep(0.01)
+    monkeypatch.setattr(W.q35.Worker, 'main', inner)
+    monkeypatch.setattr(W.PiEvalWorker, 'refresh', lambda self: None)
+    monkeypatch.setattr(W.PiEvalWorker, 'keep_admission', nothing)
+    monkeypatch.setattr(W, 'GONE_EVERY', 0.01)
+    monkeypatch.setattr(W.q35, 'STOP', False)
+    asyncio.run(asyncio.wait_for(w.main(), 5))
+    assert len(ticks) == 20 and not w.gone_exited and not w.leaving

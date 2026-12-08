@@ -235,8 +235,16 @@ def parse_argv(argv) -> dict:
             continue
         if '=' in a:
             k, v = a.split('=', 1)
-            out[k] = v
+            out[k] = [v] if k == '--kv-cache-dtype-skip-layers' else v
             i += 1
+        elif a == '--kv-cache-dtype-skip-layers':
+            # vLLM consumes every index or layer type until the next flag.
+            i += 1
+            layers = []
+            while i < len(argv) and not str(argv[i]).startswith('--'):
+                layers.append(str(argv[i]))
+                i += 1
+            out[a] = layers
         elif i + 1 < len(argv) and not str(argv[i + 1]).startswith('--'):
             out[a] = str(argv[i + 1])
             i += 2

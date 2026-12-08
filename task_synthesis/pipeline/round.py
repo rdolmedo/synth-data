@@ -33,6 +33,7 @@ from synth.common import PROXY_ENV, PYTHON, atomic, read  # noqa: E402
 from tbshared import reslog  # noqa: E402  (the one cgroup sampler, #445 item 2)
 from ..common import ROOT, frozen_checkout, pin_planned_run  # noqa: E402
 from tbshared import serving  # noqa: E402
+from tbshared import runpack  # noqa: E402  (a finished round may be packed whole, #706)
 from . import explore, prompts, specs as specs_mod  # noqa: E402
 from .claims import Claims  # noqa: E402
 from .package import BASE_REF, PackageError, materialize, parse, rehost  # noqa: E402
@@ -121,6 +122,7 @@ class Round:
         self.work, self.tasks = self.dir / 'work', self.dir / 'tasks'
         if (self.dir / 'packed' / 'index.json').exists():   # roundpack: a packed round is finished; never write into it
             raise SystemExit(f'{self.dir} is packed (roundpack, #245): a packed round does not run again')
+        runpack.refuse_packed(self.dir, 'a round job (it writes work/ and tasks/)')
         self.shard, self.shards = getattr(a, 'shard', 0) or 0, getattr(a, 'shards', 1) or 1
         self.suffix = '' if self.shard == 0 else f'.s{self.shard}'
         for d in (self.work, self.tasks):
@@ -1198,6 +1200,7 @@ def report(round_name, in_job=False):
     from collections import Counter, defaultdict
     from .textsim import decon, near_duplicates, near_duplicates_fast
     d = ROUNDS / round_name
+    runpack.refuse_packed(d, 'round report (it reads work/ and rewrites summary.json, REPORT.md)')
     recs = collect(round_name)
     n = len(recs)
     st = Counter(r['status'] for r in recs)
@@ -1313,6 +1316,7 @@ async def rejudge(a):
     d = ROUNDS / a.round
     if (d / 'packed' / 'index.json').exists():
         raise SystemExit(f'{d} is packed (roundpack, #245): rejudge writes record.json; not on a packed round')
+    runpack.refuse_packed(d, 'rejudge (it writes record.json)')
     await wait_healthy(a.judge)
     llm = Endpoint(a.judge, max_in_flight=a.concurrency)
     todo = []
@@ -1345,6 +1349,7 @@ SUBMIT_ONLY = ('op', 'bid', 'cheap_bid', 'cpus', 'memory_gib', 'disk_gib', 'jobs
 def submit(a, module='round', d=None, name=None):
     """CPU job running `python -m task_synthesis.pipeline.<module> run <a's options>` from a frozen checkout."""
     d = d or ROUNDS / a.round
+    runpack.refuse_packed(d, f'{module} submit (its job writes into the round)')
     if module == 'round':   # a production run's round, also when submitted by hand: the run's registry root
         pin_planned_run(a.round)
     if module == 'round' and (d / 'assets').exists() and not (d / 'specs.jsonl').exists():
@@ -1463,6 +1468,9 @@ def rehost_rounds(names):
     from .cohort import COHORTS
     dirs = ([d for n in names for d in (ROUNDS / n, COHORTS / n) if (d / 'tasks').is_dir()] if names else
             sorted(d for root in (ROUNDS, COHORTS) if root.is_dir() for d in root.iterdir() if (d / 'tasks').is_dir()))
+    for n in names:   # a packed round (#706) has no loose tasks/; with no names, packed rounds are not listed above
+        for root in (ROUNDS, COHORTS):
+            runpack.refuse_packed(root / n, 'rehost (it rewrites tasks/ in place)')
     missing = [n for n in names if not any((root / n / 'tasks').is_dir() for root in (ROUNDS, COHORTS))]
     if missing:
         raise SystemExit(f'no tasks/ in rounds or cohorts for: {missing}')

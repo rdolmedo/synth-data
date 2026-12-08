@@ -358,3 +358,31 @@ def test_grade_missing_answer_stays_infra_without_generation(tmp_path, monkeypat
     monkeypatch.setattr(run, 'answer_item', lambda *a: (_ for _ in ()).throw(AssertionError('model contacted')))
     row = run.process((it, 0, None), {'stage': 'grade', 'tdir': tmp_path, 'run_dir': tmp_path, 'answers_from': None})
     assert row['status'] == 'infra_error' and row['stage'] == 'model' and row['score'] is None
+
+
+def test_pool_size_caps_lane_threads_at_budget_plus_margin():
+    # #604: one thread per remaining item (~875) GIL-convoyed a 1-CPU client; the lane can never have more than the
+    # dispatcher's budget in flight, so the pool stops at budget + margin.
+    assert run.pool_size(873, True, 256, 256) == 256 + run.POOL_MARGIN   # default stage: generate
+    assert run.pool_size(100, True, 256, 256) == 100            # fewer items than the cap: one thread each
+    assert run.pool_size(5000, True, 2048, 32) == 1024          # the old hard ceiling stays
+    assert run.pool_size(873, True, None, 256) == 256 + run.POOL_MARGIN   # no budget recorded: --concurrency
+    assert run.pool_size(873, True, 64, 256) == 256 + run.POOL_MARGIN     # a larger --concurrency still counts
+    assert run.pool_size(873, False, None, 32) == 32            # without a lane: --concurrency, unchanged
+    assert run.pool_size(0, True, 256, 256) == 1
+
+
+def test_pool_size_keeps_one_thread_per_item_outside_generate():
+    # review of #605: in the 'all' stage a pool thread also judges; capped threads stuck on a slow judge would leave
+    # granted lane credit unspent, so only the generate stage is capped.
+    assert run.pool_size(873, True, 256, 256, 'all') == 873
+    assert run.pool_size(5000, True, 256, 256, 'all') == 1024
+    assert run.pool_size(873, True, 256, 256, 'generate') == 256 + run.POOL_MARGIN
+
+
+def test_lane_budget_ceiling():
+    from aa_evals.common.dispatch.lane import budget_ceiling
+    assert budget_ceiling({'budget': 256}) == 256
+    assert budget_ceiling({'budget': 256, 'auto_budget': True}) == 512
+    assert budget_ceiling({'budget': 256, 'auto_budget': True, 'budget_max': 300}) == 300
+    assert budget_ceiling({}) is None

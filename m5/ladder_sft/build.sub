@@ -1,5 +1,5 @@
 # M5 ladder SFT data: records + render pool of one source (build_suite.sh). Macros: SUITE, CPUS, MEM_GB.
-SUITE = automationbench
+SUITE = gdpval
 CPUS = 16
 MEM_GB = 96
 universe = vanilla

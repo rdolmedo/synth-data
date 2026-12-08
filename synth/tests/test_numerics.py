@@ -68,6 +68,19 @@ class Numerics(unittest.TestCase):
             (Path(d) / 'model' / 'chat_template.jinja').write_text('other')
             self.assertNotEqual(base['sha256'], self.record(slug, 20000, d)['sha256'])
 
+    def test_hash_moves_with_effective_kv_scales_at_same_path(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / 'scales.json'
+            env = {'MOCHI_KV_SCALES': str(path)}
+            for base in ({}, env):
+                with self.subTest(inherited=bool(base)):
+                    path.write_text('{"27": {"v": 0.5}}')
+                    first = numerics.replica_numerics({}, [], env, model_dir=d, protocol={}, base_env=base)
+                    self.assertEqual(first['kv_scales_sha256'], numerics.file_sha256(path))
+                    path.write_text('{"27": {"v": 1.0}}')
+                    second = numerics.replica_numerics({}, [], env, model_dir=d, protocol={}, base_env=base)
+                    self.assertNotEqual(first['sha256'], second['sha256'])
+
     def test_recording_changes_neither_command_nor_cache_key(self):
         with tempfile.TemporaryDirectory() as d:
             fake_checkpoint(Path(d) / 'model')

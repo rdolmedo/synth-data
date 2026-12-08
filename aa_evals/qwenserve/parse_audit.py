@@ -12,15 +12,18 @@ tool calls, and the defects the smoke checks for:
   python parse_audit.py RUN [RUN ...]
 """
 import collections
-import glob
 import json
 import sys
-import tarfile
 from pathlib import Path
+
+_ROOT = str(Path(__file__).resolve().parents[2])
+if _ROOT not in sys.path:
+    sys.path.append(_ROOT)   # the repo root (python parse_audit.py): runpack reads packed runs' attempts (#706)
+from aa_evals.common import runpack  # noqa: E402
 
 
 def responses(tar_path):
-    with tarfile.open(tar_path) as tf:
+    with runpack.open_tar(tar_path) as tf:
         for m in tf.getmembers():
             if m.isfile() and '/wire-responses/' in m.name and m.name.endswith('.response'):
                 yield m.name, tf.extractfile(m).read().decode(errors='replace')
@@ -46,7 +49,7 @@ def main():
     tot = collections.Counter()
     examples = collections.defaultdict(list)
     for run in sys.argv[1:]:
-        for t in sorted(glob.glob(str(Path(run) / 'attempts' / '*' / 'trial.tar.gz'))):
+        for t in sorted(runpack.glob(str(Path(run) / 'attempts' / '*' / 'trial.tar.gz'))):
             for name, sse in responses(t):
                 reas, cont, tools, fin, usage = parse(sse)
                 tot['responses'] += 1

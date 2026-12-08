@@ -20,6 +20,7 @@ import time
 from pathlib import Path
 
 from synth.common import atomic
+from tbshared import runpack   # a finished round may be packed whole (#706)
 
 from ..common import ROOT
 from .package import PackageError, materialize, parse
@@ -159,6 +160,7 @@ def paired(round_name, sid):
 
 def report(cohort, round_name):
     d = COHORTS / cohort
+    runpack.refuse_packed(ROUNDS / round_name, 'cohort report (roundpack.RoundFiles reads the round\'s loose work/)')
     rows = []
     for p in sorted((d / 'records').glob('s*.json')):
         if p.name.endswith('.check.json'):

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import random
 import time
 from pathlib import Path
@@ -18,7 +19,8 @@ from pathlib import Path
 import httpx
 
 SERVING = Path('/data/aai/tbench/tasksynth/serving')
-ALLOC = Path('/opt/aai/m5-coord/alloc.json')
+# M5_ALLOC: a later campaign's own alloc.json (same schema), e.g. sft-synth (2026-11-25); default the M5 coordinator's
+ALLOC = Path(os.environ.get('M5_ALLOC', '/opt/aai/m5-coord/alloc.json'))
 WORKER = 'critpt'
 
 

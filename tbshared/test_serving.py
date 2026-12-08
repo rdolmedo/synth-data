@@ -96,6 +96,29 @@ def test_release_only_our_job_from_job_json(tmp_path):
     assert serving.release('srv', 'x', tmp_path / 'b', runner=condor('2 user'))['why'] == 'no job.json'
 
 
+def test_release_together_is_one_condor_rm_of_our_jobs_only(tmp_path):
+    for name, jid in (('a', '7.0'), ('b', '8.0'), ('c', '9.0')):
+        (tmp_path / name).mkdir()
+        (tmp_path / name / 'job.json').write_text(json.dumps({'job_id': jid}))
+    (tmp_path / 'd').mkdir()                                     # no job.json
+    calls = []
+
+    def run(argv, **kw):
+        calls.append(argv)
+        if argv[0] == 'condor_q':
+            out = {'7.0': '2 user', '8.0': '2 user', '9.0': '2 someone'}[argv[1]]
+            return types.SimpleNamespace(returncode=0, stdout=out)
+        return types.SimpleNamespace(returncode=0, stdout='')
+    recs = serving.release_together(['a', 'b', 'c', 'd'], 'downsize', tmp_path, runner=run, user='user')
+    assert [c for c in calls if c[0] == 'condor_rm'] == [['condor_rm', '7.0', '8.0']]   # ONE call, ours only
+    assert [(r['name'], r['action']) for r in recs] == [('a', 'removed'), ('b', 'removed'), ('c', 'none'), ('d', 'none')]
+    assert recs[2]['why'] == 'owner someone is not user' and recs[3]['why'] == 'no job.json'
+    assert json.loads((tmp_path / 'a' / 'released.jsonl').read_text())['action'] == 'removed'
+    broken = condor(None)                                        # condor_q fails: nothing removed
+    assert all(r['action'] == 'none' for r in serving.release_together(['a'], 'x', tmp_path, runner=broken, user='user'))
+    assert not any(c[0] == 'condor_rm' for c in broken.calls)
+
+
 def test_state_survives_endpoints_appearing_between_reads(tmp_path, monkeypatch):
     """Review of PR C: serve_teacher creates endpoints.json once healthy. If it appears after the first read, state()
     must not crash (it used to read the file twice and call .get on the first, None, result)."""

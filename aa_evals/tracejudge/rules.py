@@ -47,6 +47,7 @@ class Hit:
 KNOWN_REASON = {
     'worker_stopped': 'harness_cutoff', 'endpoint_moved': 'network', 'proxy_outage': 'network',
     'pi_backend_unreachable': 'network', 'pi_backend_timeout': 'network', 'llm_backend_unreachable': 'network',
+    'pi_error_ended': 'network',   # any other API error Pi gave up on (e.g. 504 under serving overload, 11-25)
     'hung_session': 'network',   # pi_eval hung-session watchdog (#531 A5): a stalled request or an idle Pi
     'response_budget_accounting': 'network',   # the guard's /detokenize under serving load (#531)
     'verifier_no_reward': 'grader_crash', 'verifier_bootstrap_timeout': 'grader_crash',

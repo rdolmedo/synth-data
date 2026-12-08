@@ -7,6 +7,7 @@ import re
 import tarfile
 from urllib.parse import urlsplit
 
+from aa_evals.common import runpack   # the attempt may sit in a packed run (#706)
 from .jsonl import physical_lines
 
 
@@ -28,10 +29,10 @@ def review_tool_network(run_dir, key, outcome, config):
 
     def sha(path):
         path = Path(path)
-        if path.is_symlink() or not path.is_file():
+        if runpack.islink(path) or not runpack.isfile(path):
             raise ValueError('review proof must be a regular file')
         h = hashlib.sha256()
-        with path.open('rb') as stream:
+        with runpack.open(path) as stream:
             for block in iter(lambda: stream.read(4 << 20), b''):
                 h.update(block)
         return h.hexdigest()
@@ -46,11 +47,11 @@ def review_tool_network(run_dir, key, outcome, config):
 
     d = Path(run_dir) / 'attempts' / key
     receipt_path = d / 'offline-proxy-review.json'
-    if not receipt_path.exists():
+    if not runpack.exists(receipt_path):
         return record
     try:
         receipt_sha = sha(receipt_path)
-        receipt = json.loads(receipt_path.read_text(), object_pairs_hook=unique)
+        receipt = json.loads(runpack.read_text(receipt_path), object_pairs_hook=unique)
         if (type(receipt.get('schema_version')) is not int or receipt['schema_version'] != 4
                 or receipt.get('key') != key or receipt.get('verdict') != 'expected_agent_tool_denial'):
             raise ValueError('tool-origin evidence requires schema4 source review')
@@ -78,7 +79,7 @@ def review_tool_network(run_dir, key, outcome, config):
         if instruction.get('sha256') != instruction_sha:
             raise ValueError('instruction hash differs')
         bindings.update(bundle_sha256=bundle_sha, instruction_sha256=instruction_sha)
-        with tarfile.open(d / 'trial.tar.gz') as tf:
+        with runpack.open_tar(d / 'trial.tar.gz') as tf:
             def archived(spec, kind):
                 name = spec.get('member', '') if isinstance(spec, dict) else ''
                 matches = [member for member in tf.getmembers() if member.name == name]
@@ -155,7 +156,7 @@ def review_tool_network(run_dir, key, outcome, config):
                 raise ValueError('continuation is not the bound paid primary response')
         bindings.update(relay_config_sha256=relay_sha, session_sha256=session_sha)
         audit_sha = proof(receipt.get('tool_network_audit'))
-        audit = json.loads(Path(receipt['tool_network_audit']['path']).read_text(), object_pairs_hook=unique)
+        audit = json.loads(runpack.read_text(receipt['tool_network_audit']['path']), object_pairs_hook=unique)
         required = {managers[item['reason']] for item in evidence if item['reason'] in managers}
         sources = audit.get('sources', [])
         if (not isinstance(sources, list) or any(not isinstance(source, dict) for source in sources)

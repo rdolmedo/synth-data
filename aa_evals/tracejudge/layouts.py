@@ -14,16 +14,18 @@ One adapter per layout (aa_evals/README.md contract plus each benchmark's own tr
                (GDPval-AA, SciCode-Verified) work through this one; see README.md.
 
 `finished()` lists keys whose attempt is over (its outcome/transcript is written). `load(key)` builds the Trace.
+Every run file is read through aa_evals.common.runpack, so a packed run (#706: attempts in _packed.zip) reads as the
+loose one did.
 """
 from __future__ import annotations
 
-import glob
 import json
 import os
 import re
 import tarfile
 from pathlib import Path
 
+from aa_evals.common import runpack
 from aa_evals.tracejudge.trace import Event, Trace, Turn
 from aa_evals.tracejudge.jsonl import physical_lines
 
@@ -40,17 +42,14 @@ HARBOR_NOISE = (
 
 
 def _read_json(path, default=None):
-    try:
-        return json.loads(Path(path).read_text())
-    except (OSError, ValueError):
-        return default
+    return runpack.read_json(path, default)
 
 
 def _jsonl(path):
     from .hook import _warn_once
     out = []
     try:
-        with open(path, errors='replace') as f:
+        with runpack.open_text(path, errors='replace') as f:
             lines = [x.removesuffix('\r') for x in f.read().split('\n')]   # '\n' only; last = '' or unterminated
     except OSError:
         return out
@@ -266,10 +265,10 @@ def _offline_proxy_review(run_dir, key, outcome, config):
     import hashlib
     def sha(path):
         path = Path(path)
-        if path.is_symlink() or not path.is_file():
+        if runpack.islink(path) or not runpack.isfile(path):
             raise ValueError('review artifact must be a regular file')
         h = hashlib.sha256()
-        with path.open('rb') as stream:
+        with runpack.open(path) as stream:
             for block in iter(lambda: stream.read(4 << 20), b''):
                 h.update(block)
         return h.hexdigest()
@@ -286,7 +285,7 @@ def _offline_proxy_review(run_dir, key, outcome, config):
     record = {'offline_proxy_review_required': True, 'offline_proxy_review_pending': True,
               'offline_proxy_review_evidence': evidence}
     path = Path(run_dir) / 'attempts' / key / 'offline-proxy-review.json'
-    if not path.exists():
+    if not runpack.exists(path):
         return record
     try:
         if not isinstance(evidence, list) or not evidence:
@@ -301,7 +300,7 @@ def _offline_proxy_review(run_dir, key, outcome, config):
                     raise ValueError('duplicate review receipt field')
                 result[name] = value
             return result
-        receipt = json.loads(path.read_text(), object_pairs_hook=unique)
+        receipt = json.loads(runpack.read_text(path), object_pairs_hook=unique)
         version = receipt.get('schema_version') if isinstance(receipt, dict) else None
         verdict = 'expected_agent_host_denial' if version == 3 else 'expected_policy_denial'
         if (not isinstance(receipt, dict) or type(version) is not int or version not in (1, 2, 3)
@@ -327,7 +326,7 @@ def _offline_proxy_review(run_dir, key, outcome, config):
             raise ValueError('instruction SHA256 differs')
         audit_field = {1: 'index_audit', 2: 'source_audit', 3: 'host_probe_audit'}[version]
         index_audit_sha = proof(receipt.get(audit_field))
-        audit = json.loads(Path(receipt[audit_field]['path']).read_text(), object_pairs_hook=unique)
+        audit = json.loads(runpack.read_text(receipt[audit_field]['path']), object_pairs_hook=unique)
         bindings = {**expected, 'source_image_sha256': source_image_sha,
                     'instruction_sha256': instruction_sha, 'bundle_sha256': config['bundle_sha256']}
         from urllib.parse import urlsplit
@@ -337,7 +336,7 @@ def _offline_proxy_review(run_dir, key, outcome, config):
             if not host_probes:
                 raise ValueError('host-probe receipt needs actual unresolved host evidence')
             relay = receipt.get('relay_config') or {}
-            with tarfile.open(d / 'trial.tar.gz') as tf:
+            with runpack.open_tar(d / 'trial.tar.gz') as tf:
                 member = tf.getmember(relay.get('member', ''))
                 if not member.isfile() or Path(member.name).name != 'config.json' or member.size > 1 << 20:
                     raise ValueError('actual trial relay config required')
@@ -455,10 +454,10 @@ class PiEvalLayout(Layout):
 
     @staticmethod
     def detect(run_dir: Path) -> bool:
-        return (run_dir / 'attempts').is_dir() and (run_dir / 'queue').is_dir()
+        return runpack.isdir(run_dir / 'attempts') and runpack.isdir(run_dir / 'queue')
 
     def finished(self):
-        keys = [Path(p).parent.name for p in glob.glob(str(self.run_dir / 'attempts' / '*' / 'outcome.json'))]
+        keys = [Path(p).parent.name for p in runpack.glob(str(self.run_dir / 'attempts' / '*' / 'outcome.json'))]
         return sorted(keys)
 
     def _counted(self) -> dict:
@@ -530,7 +529,7 @@ class PiEvalLayout(Layout):
         events += self._harbor_log(d / 'harbor.log')
         turns = []
         arc = d / 'trial.tar.gz'
-        if arc.exists():
+        if runpack.exists(arc):
             ev2, turns = self._archive(arc, o.get('trial_dir_in_archive'))
             events += ev2
         counted = self._counted().get(key, True)
@@ -539,7 +538,7 @@ class PiEvalLayout(Layout):
     @staticmethod
     def _harbor_log(path: Path) -> list[Event]:
         try:
-            lines = path.read_text(errors='replace').splitlines()
+            lines = runpack.read_text(path, errors='replace').splitlines()
         except OSError:
             return []
         ev, seen = [], set()
@@ -555,7 +554,7 @@ class PiEvalLayout(Layout):
     def _archive(self, arc: Path, trial_rel: str | None):
         events, turns, pending_call = [], [], None
         try:
-            tf = tarfile.open(arc)
+            tf = tarfile.open(fileobj=runpack.open(arc))
             members = tf.getmembers()
         except (OSError, tarfile.TarError) as e:
             return [Event('archive', f'unreadable trial archive: {e!r}', str(arc))], []
@@ -694,10 +693,10 @@ class TranscriptDirLayout(Layout):
 
     @staticmethod
     def detect(run_dir: Path) -> bool:
-        return (run_dir / 'transcripts').is_dir() and bool(glob.glob(str(run_dir / 'transcripts' / '*.r*.json')))
+        return runpack.isdir(run_dir / 'transcripts') and bool(runpack.glob(str(run_dir / 'transcripts' / '*.r*.json')))
 
     def finished(self):
-        return sorted(Path(p).name[:-5] for p in glob.glob(str(self.run_dir / 'transcripts' / '*.r*.json')))
+        return sorted(Path(p).name[:-5] for p in runpack.glob(str(self.run_dir / 'transcripts' / '*.r*.json')))
 
     def _split(self, key):
         item, _, rep = key.rpartition('.r')
@@ -974,7 +973,7 @@ class GenericLayout(Layout):
         if p.suffix == '.gz':
             import gzip
             try:
-                return json.loads(gzip.open(p).read())
+                return json.loads(gzip.open(runpack.open(p)).read())
             except (OSError, ValueError):
                 return None
         return _read_json(p)
@@ -1025,7 +1024,7 @@ class GDPvalLayout(GenericLayout):
 
     @staticmethod
     def detect(run_dir):
-        if not (run_dir / 'attempts').is_dir():
+        if not runpack.isdir(run_dir / 'attempts'):
             return False
         cfg = _read_json(run_dir / 'config.json', {}) or {}
         return run_dir.parent.name in ('gdpval', 'gdpval_aa') or \
@@ -1048,9 +1047,9 @@ class GDPvalLayout(GenericLayout):
         max_tries = limits.get('max_infra_tries', 4) if isinstance(limits, dict) else 4
         if not isinstance(max_tries, int) or max_tries < 1:
             max_tries = 4
-        for d in sorted((self.run_dir / 'attempts').glob('*')):
+        for d in map(Path, runpack.glob(str(self.run_dir / 'attempts' / '*'))):
             m = re.fullmatch(r'(.+)__r(\d+)', d.name)
-            if not d.is_dir() or not m:
+            if not runpack.isdir(d) or not m:
                 continue
             tid, repeat = m.group(1), int(m.group(2))
             key = f'{tid}/r{repeat}'
@@ -1060,7 +1059,7 @@ class GDPvalLayout(GenericLayout):
             outcome = _read_json(d / 'outcome.json', {}) or {}
             if not isinstance(outcome, dict) or outcome.get('status') not in ('ok', 'infra_error'):
                 continue
-            if outcome['status'] == 'infra_error' and len(list(d.glob('outcome.infra*.json'))) + 1 < max_tries:
+            if outcome['status'] == 'infra_error' and len(runpack.glob(str(d / 'outcome.infra*.json'))) + 1 < max_tries:
                 continue  # the worker will replace this transcript under the same logical key
             policy = item.get('agent_network', outcome.get('agent_network', self.config.get(
                 'agent_network', {'mode': 'legacy-online', 'recorded': False})))

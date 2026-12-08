@@ -31,7 +31,7 @@ def reseed(a, b):
     src, out = root / 'specs' / f'b{b:03d}.jsonl', root / 'specs' / f'b{100 + b:03d}.jsonl'
     if out.exists() or not src.exists():
         return
-    missing = [l for l in src.read_text().splitlines() if l.strip() and json.loads(l).get('seed_missing')]
+    missing = [l for l in src.read_text().split('\n') if l.strip() and json.loads(l).get('seed_missing')]
     raw, tmp = root / 'specs' / f'.b{100 + b:03d}.raw.jsonl', root / 'specs' / f'.b{100 + b:03d}.tmp'
     write_atomic(raw, ''.join(l + '\n' for l in missing), check=lambda p: verify_jsonl(p, len(missing)))
     t0 = time.time()
@@ -57,7 +57,7 @@ def seed_batches(a):
         if out.exists():
             continue
         raw = root / 'specs' / f'.b{b:03d}.raw.jsonl'
-        specs = gen.make_specs(a.batch_size, seed=1000 + b, prefix=f'b{b:03d}-')
+        specs = gen.make_specs(a.batch_size, seed=1000 + b, partition=a.partition, prefix=f'b{b:03d}-')
         write_atomic(raw, ''.join(json.dumps(sp, ensure_ascii=False) + '\n' for sp in specs),
                      check=lambda p: verify_jsonl(p, len(specs)))
         tmp = root / 'specs' / f'.b{b:03d}.tmp'
@@ -144,12 +144,16 @@ async def gen_follow(a):
             out = root / 'problems' / f'{b}.jsonl'
             done = set()
             if out.exists():
-                for l in out.read_text().splitlines():
+                for l in out.read_text().split('\n'):
                     try:
                         done.add(json.loads(l)['id'])
                     except (ValueError, KeyError):
                         pass
-            specs = [json.loads(l) for l in sf.read_text().splitlines() if l.strip()]
+            try:   # a just-renamed batch can read back torn on another Lustre client: retry on the next scan
+                specs = [json.loads(l) for l in sf.read_text().split('\n') if l.strip()]
+            except ValueError as e:
+                print(f'{b}: unreadable ({e}); retrying on the next scan', flush=True)
+                continue
             specs = [s for s in specs if s['id'] not in done and not s.get('seed_missing')]
             started.add(b)
             locks[b] = asyncio.Lock()
@@ -184,6 +188,8 @@ def main():
     s.add_argument('--batches', type=int, required=True)
     s.add_argument('--start', type=int, default=0)
     s.add_argument('--batch-size', type=int, default=2000)
+    s.add_argument('--partition', default=None, choices=[None, 'knowledge', 'reasoning'],
+                   help='draw only this partition (the taxonomy fit within it); default both, as fitted')
     s.add_argument('--reseed-upto', type=int, default=0, help='re-seed seed_missing specs of batches < N first')
     s.add_argument('--blocklist', default='/data/aai/m5/hle/private/blocklist.json')
     s.add_argument('--local-copy', default=os.environ.get('_CONDOR_SCRATCH_DIR'))

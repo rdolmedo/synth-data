@@ -147,7 +147,7 @@ def text_message(text, original):
     return {'role': 'assistant', 'reasoning_content': '', 'content': text}
 
 
-def process(result, raw_text, cap, requested, budget, tools=None):
+def process(result, raw_text, cap, requested, budget, tools=None, at_warning=False):
     """Return charged generation separately from the retained SFT message/IDs.
 
     The default budget unit remains Snowball tokens, but counts *raw generated*
@@ -155,6 +155,13 @@ def process(result, raw_text, cap, requested, budget, tools=None):
     and its thresholds computed in that same tokenizer. Cross-tokenizer conversion
     can exceed a Snowball boundary in one backend call; charge the excess instead
     of refunding it, and never generate again after the total is exhausted.
+
+    With the budget's opt-in 'teacher_headroom' (the teacher was asked for more native tokens than the cap,
+    response_budget.teacher_request), text past the cap is headroom, not generation the old protocol would have made:
+    the reply is clipped and charged at the cap. At the warning (`at_warning`: this turn's cap is the warning
+    threshold), when the cut falls inside a tool call that the teacher closed within its headroom, the call is kept
+    and executed and the turn is charged the cap: the equivalent of WARNING_TOOL_COMPLETION, which needs the teacher's
+    raw call format to detect an open call (Super/Snowball/Datakit) and so never fires for other teachers.
     """
     choice = result['choices'][0]
     native_ids = choice.get('token_ids')
@@ -180,6 +187,10 @@ def process(result, raw_text, cap, requested, budget, tools=None):
     native_limit = choice['finish_reason'] == 'length' or len(native_ids) >= requested
     truncated_tool = bool(original.get('tool_calls')) and (
         unfinished_tool(raw_text) or (native_limit and invalid_arguments(original, tools)))
+    headroom = budget.get('teacher_headroom') if counting != 'backend-native' else None
+    if headroom and not truncated_tool:
+        return _headroom(choice, original, native_ids, raw_ids, cap, requested, budget, tools, at_warning,
+                         counting, headroom, native_limit)
     interrupted = generated > cap or choice['finish_reason'] == 'length' or truncated_tool
     if interrupted:
         # Never send an incomplete RPC to Pi. Keep the actual generated text as
@@ -198,8 +209,77 @@ def process(result, raw_text, cap, requested, budget, tools=None):
         message = B.normalize(original)
         ids = B.encode(B.body(message))
         choice['message'] = message
-    return {'message': message, 'ids': ids, 'clipped': interrupted,
-            'charged_tokens': generated, 'native_tokens': len(native_ids),
-            'raw_snowball_tokens': len(raw_ids), 'token_counting': counting,
-            'native_limit_hit': native_limit, 'truncated_tool_call': truncated_tool,
-            'accounting_policy': ACCOUNTING_POLICY}
+    charged = generated
+    if headroom:   # a truncated call under headroom: the raw-text path above, charged at most the cap; the
+        # teacher's own native limit at the warning (it needs more tokens than the budget's for this text) is the warning
+        warning_limit = at_warning and native_limit and requested == B.teacher_request(cap, budget)
+        charged = cap if (generated > cap or warning_limit) else generated
+    out = {'message': message, 'ids': ids, 'clipped': interrupted,
+           'charged_tokens': charged, 'native_tokens': len(native_ids),
+           'raw_snowball_tokens': len(raw_ids), 'token_counting': counting,
+           'native_limit_hit': native_limit, 'truncated_tool_call': truncated_tool,
+           'accounting_policy': ACCOUNTING_POLICY}
+    if headroom:
+        out['headroom'] = {'teacher_headroom': headroom, 'units': 'raw', 'generated': generated}
+    return out
+
+
+def _body_prefix(m, k, counting):
+    """The first k budget units of m's student-template body as a plain assistant message (reasoning / content)."""
+    if counting == 'super':
+        raw = B.super_tokenizer().decode(B.super_ids(B.body(m))[:k], skip_special_tokens=False).removesuffix(B.SUPER_EOS)
+    else:
+        raw = B.tokenizer().decode(B.encode(B.body(m))[:k], skip_special_tokens=False).removesuffix(B.EOT)
+    if '</think>' in raw:
+        reasoning, content = raw.split('</think>', 1)
+        return {'role': 'assistant', 'reasoning_content': reasoning.rstrip('\n'), 'content': content.lstrip('\n')}
+    return {'role': 'assistant', 'reasoning_content': raw, 'content': ''}
+
+
+def _headroom(choice, original, native_ids, raw_ids, cap, requested, budget, tools, at_warning, counting, headroom,
+              native_limit):
+    """process() under the opt-in 'teacher_headroom': the reply counted and clipped as the single-turn synthesis does
+    (m5/ds/gen_flat.py): in the budget's units of the student-template body of the parsed message (super: Super tokens,
+    response_budget.super_clip; snowball: response_budget.clip), not of the teacher's raw text (whose EOS / call markup,
+    e.g. DeepSeek's DSML, would cost budget the body does not have). Over the cap: clipped and charged the cap; a cut
+    inside a call therefore keeps the call's partial text in the template's own format. At the warning: a call the
+    teacher closed within its headroom is kept and executed (charged the cap); the teacher's own native limit reached
+    before the cap (requested = teacher_request(cap)) counts as reaching the warning."""
+    m = B.normalize(original)
+    count = (lambda x: len(B.super_ids(B.body(x)))) if counting == 'super' else (lambda x: len(B.encode(B.body(x))))
+    n = count(m)
+    info = {'teacher_headroom': headroom, 'units': 'body', 'generated': n}
+    # the teacher stopped at its limit (not a natural stop that happens to end on the last allowed token)
+    at_limit = choice['finish_reason'] == 'length' or (native_limit and choice['finish_reason'] != 'stop')
+    warning_limit = at_warning and at_limit and requested == B.teacher_request(cap, budget)
+    keep, clip, charged = True, False, n
+    if n > cap:
+        info['uncharged_overshoot'] = n - cap
+        pre = {k: v for k, v in m.items() if k != 'tool_calls'}
+        pre_n = count(pre) - 1   # without the calls (and the turn's closing EOS)
+        if at_warning and m.get('tool_calls') and not at_limit and not invalid_arguments(m, tools) and pre_n <= cap:
+            info.update(warning_call=True, pre_call_tokens=pre_n)
+            charged = cap
+        else:
+            keep, clip, charged = False, True, cap
+    elif at_limit:
+        # a native limit below the cap: the teacher's per-response or context limit (pre-warning: context, Pi
+        # continues), or at the warning its headroom limit (charged as the warning)
+        keep, clip = False, True
+        if warning_limit:
+            charged = cap
+            info['warning_at_native_limit'] = True
+    if keep:
+        message = m
+    elif n > cap:   # the body's first cap units as text: a call cut there is its partial template text, never executable
+        message = _body_prefix(m, cap, counting)
+        choice['finish_reason'] = 'length'
+    else:   # stopped at the teacher's limit below the cap: a parsed call there may be truncated, so it is left out
+        message = {k: v for k, v in m.items() if k != 'tool_calls'}
+        choice['finish_reason'] = 'length'
+    ids = B.encode(B.body(message))
+    choice['message'] = message
+    return {'message': message, 'ids': ids, 'clipped': clip, 'charged_tokens': charged,
+            'native_tokens': len(native_ids), 'raw_snowball_tokens': len(raw_ids), 'token_counting': counting,
+            'native_limit_hit': native_limit, 'truncated_tool_call': False,
+            'accounting_policy': ACCOUNTING_POLICY + '+teacher-headroom-body-v1', 'headroom': info}

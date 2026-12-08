@@ -3,9 +3,12 @@
   python -m synth.export --kind train|eval|smoke|all     (SYNTH_CAMPAIGN=...)
 
 Native event IDs are counted once. Branch/compaction boundaries carry context
-references, not copied prefixes. The system prompt and tool schemas come from
-the first served request in the attempt's wire log and are counted once per
-trajectory. Loss weight is 1 only for complete assistant turns (stop/toolUse)
+references, not copied prefixes. Capped-compaction attempts (#708) export one
+segment per context window: each compaction starts a segment with Pi's summary
+message (zero loss) and references the messages it retained (retained_event_ids,
+from its firstKeptEntryId); summary requests are not agent turns. The system
+prompt and tool schemas come from the first served request in the attempt's
+wire log and are counted once per trajectory. Loss weight is 1 only for complete assistant turns (stop/toolUse)
 that no shared annotation zeroes; the context guard's synthetic stop is 0.
 Non-assistant and truncated turns still count as context tokens.
 """
@@ -29,7 +32,8 @@ from .serializers import serializer_for
 from .wire import load as load_wire, sse_events
 
 sys.path.insert(0, str(REPO))
-from tb_agents.pi_context_limit import CAP_MARK  # noqa: E402
+from tb_agents.pi_context_limit import (CAP_MARK, COMPACTION_SUMMARY_PREFIX, COMPACTION_SUMMARY_SUFFIX,  # noqa: E402
+                                        is_summary_request, notice_base_text)
 
 EXPORTER_VERSION = 'synth-pi-source-graph-v1'
 OMITTED_IMAGE_NOTE = '[Current model does not support images. The image will be omitted from this request.]'
@@ -75,6 +79,42 @@ def convert(message):
     return result
 
 
+def attempt_compaction(campaign, item):
+    """The capped-compaction record this attempt ran with (#708; attempt.json's protocol, written by the worker), or
+    False. Attempts without a recorded protocol (campaigns frozen before 2026-11-14) follow the campaign's setting."""
+    protocol = (item or {}).get('protocol')
+    if isinstance(protocol, dict):
+        return protocol.get('compaction') or False
+    return campaign.protocol.get('compaction') or False
+
+
+def compaction_defect(campaign, path, entries, compaction):
+    """A protocol defect (admission paused, the export refused): any branch summary; a compaction in an attempt
+    without compaction; more compactions than the attempt's protocol allows."""
+    kinds = [e.get('type') for e in entries]
+    count = kinds.count('compaction')
+    if 'branch_summary' in kinds or (count and not compaction):
+        reason, message = ('Automatic compaction/summary in a no-compaction campaign; admission paused.',
+                           'Protocol defect: compaction is forbidden in this campaign')
+    elif compaction and count > compaction['max']:
+        reason, message = (f'{count} compactions in an attempt allowed {compaction["max"]}; admission paused.',
+                           f'Protocol defect: {count} compactions > {compaction["max"]}')
+    else:
+        return
+    atomic(campaign.ops / 'protocol-defect.json', {'time': time.time(), 'source': str(path), 'reason': reason})
+    raise ValueError(message)
+
+
+def summary_message(summary, wire):
+    """Pi's compaction summary as the model saw it, flattened to a str content (the counting encoders take str
+    contents): COMPACTION_SUMMARY_PREFIX + summary + COMPACTION_SUMMARY_SUFFIX (Pi 1.2.0 convertToLlm), and whether a
+    served request carried exactly that message (the proxy logs Pi's own requests, before any guard notice)."""
+    text = COMPACTION_SUMMARY_PREFIX + summary + COMPACTION_SUMMARY_SUFFIX
+    exact = any(m.get('role') == 'user' and notice_base_text(m.get('content')) == text
+                for r in wire for m in r.get('messages', [])[:3])
+    return {'role': 'user', 'content': text}, exact
+
+
 def wire_logs(folder):
     """The proxy writes under .pi-cont16k/<name>-*/ and moves it into the trial at teardown."""
     return sorted({*folder.glob('harbor/pi-cont16k/wire.jsonl'), *folder.glob('.pi-cont16k/*/wire.jsonl')})
@@ -108,8 +148,10 @@ def export_one(campaign, folder, serializer):
     system = next((m for m in first['messages'] if m['role'] == 'system'), None)
     if system is None:
         raise ValueError('Missing actual system prompt')
-    if any(r.get('tools', tools) != tools for r in wire):
+    agent_wire = [r for r in wire if not is_summary_request(r)]   # compaction summary requests carry no tools
+    if any(r.get('tools', tools) != tools for r in agent_wire):
         raise ValueError('Tool schema changed within a trajectory; requires separate schema segments')
+    compaction = attempt_compaction(campaign, item)
     sessions, segments, seen = [], [], set()
     message_count = assistant_count = 0
     for path in native:
@@ -146,10 +188,7 @@ def export_one(campaign, folder, serializer):
             if str(path).endswith(annotated['source']) and annotated.get('sha256') == sha(path):
                 shared_weights.update({e['id']: e['sft_loss_weight'] for e in annotated['entries']
                                        if e.get('id') and 'sft_loss_weight' in e})
-        if not campaign.protocol['compaction'] and any(e.get('type') in ('compaction', 'branch_summary') for e in entries):
-            atomic(campaign.ops / 'protocol-defect.json', {'time': time.time(), 'source': str(path),
-                'reason': 'Automatic compaction/summary in a no-compaction campaign; admission paused.'})
-            raise ValueError('Protocol defect: compaction is forbidden in this campaign')
+        compaction_defect(campaign, path, entries, compaction)
         session_id = next((e['id'] for e in entries if e.get('type') == 'session'), str(path))
         by_id = {e['id']: e for e in entries if e.get('id') and e.get('type') != 'session'}
         if len(by_id) != sum(bool(e.get('id')) and e.get('type') != 'session' for e in entries):
@@ -157,6 +196,8 @@ def export_one(campaign, folder, serializer):
         for e in entries:
             if e.get('parentId') and e['parentId'] not in by_id:
                 raise ValueError(f'Missing parent {e["parentId"]}')
+        # messages Pi dropped from its context (an overflow-recovery or retried attempt: context_edit, replacement null)
+        omitted = {e.get('targetId') for e in entries if e.get('type') == 'context_edit' and e.get('replacement') is None}
         segment = previous = None
         for e in entries:
             eid = e.get('id')
@@ -176,20 +217,27 @@ def export_one(campaign, folder, serializer):
                     ancestry.append(parent)
                     parent = by_id[parent].get('parentId')
                 ordered = list(reversed(ancestry))
-                last_compaction = next((by_id[x] for x in reversed(ordered) if by_id[x].get('type') == 'compaction'), None)
-                effective = ordered
+                # The compaction that defines this segment's context: the segment's own first entry when it is one (a
+                # new window: its summary, then the messages it retained), else the newest one on the path.
+                last_compaction = e if e.get('type') == 'compaction' else next(
+                    (by_id[x] for x in reversed(ordered) if by_id[x].get('type') == 'compaction'), None)
+                effective, retained = ordered, []
                 if last_compaction:
                     first_kept = last_compaction.get('firstKeptEntryId')
                     if first_kept and first_kept not in by_id:
                         raise ValueError('Compaction firstKeptEntryId missing from native graph')
-                    kept_at = ordered.index(first_kept) if first_kept in ordered else len(ordered)
-                    compact_at = ordered.index(last_compaction['id'])
-                    retained = [x for x in ordered[kept_at:compact_at] if by_id[x].get('type') == 'message']
+                    compact_at = len(ordered) if last_compaction is e else ordered.index(last_compaction['id'])
+                    kept_at = ordered.index(first_kept) if first_kept in ordered[:compact_at] else compact_at
+                    # as Pi's buildContextEntries: messages from firstKeptEntryId (no system prompt, older compactions
+                    # contribute nothing), minus the attempts Pi dropped from its context
+                    retained = [x for x in ordered[kept_at:compact_at] if by_id[x].get('type') == 'message'
+                                and by_id[x]['message'].get('role') != 'system' and x not in omitted]
                     effective = [last_compaction['id']] + retained + ordered[compact_at + 1:]
+                window = 1 + sum(by_id[x].get('type') == 'compaction' for x in ordered) + (e.get('type') == 'compaction')
                 segment = {'session_id': session_id, 'index': len(segments), 'parent_event_id': e.get('parentId'),
                     'context_event_ids': ordered, 'effective_context_event_ids': effective,
-                    'last_compaction': last_compaction,
-                    'context_reconstruction': 'Root-to-parent native path; after the last compaction use its summary, retained messages from firstKeptEntryId, and post-compaction messages. Exact served snapshots remain in the wire log.',
+                    'last_compaction': last_compaction, 'window': window, 'retained_event_ids': retained,
+                    'context_reconstruction': 'Root-to-parent native path; after the last compaction use its summary, retained messages from firstKeptEntryId, and post-compaction messages. A segment that starts with a compaction is a new context window: its summary message, then retained_event_ids (messages of earlier segments), then its own messages. Exact served snapshots remain in the wire log.',
                     'boundary': e.get('type') if boundary else 'start',
                     'event_ids': [], 'messages': [], 'loss_weights': [], 'compactions': []}
                 segments.append(segment)
@@ -210,17 +258,18 @@ def export_one(campaign, folder, serializer):
                 summary = e.get('summary')
                 segment['compactions'].append(e)
                 if summary:
-                    actual = next((m for r in wire for m in r.get('messages', [])
-                                   if m.get('role') == 'user' and summary in text_content(m.get('content'))), None)
-                    segment['messages'].append({'event_id': eid, 'message': actual or {'role': 'user', 'content': summary},
-                        'loss_weight': 0, 'source': 'native_compaction_summary', 'exact_wire_wrapper': actual is not None})
+                    # a str content (the counting encoders reject Pi's list content), as the served request had it
+                    message, exact = summary_message(summary, wire)
+                    segment['messages'].append({'event_id': eid, 'message': message, 'loss_weight': 0,
+                        'source': 'native_compaction_summary', 'exact_wire_wrapper': exact})
             previous = eid
         sessions.append({'session_id': session_id, 'source': str(path.relative_to(folder)), 'sha256': sha(path),
                          'entries': entries, **({'graph_recovery': graph_recovery} if graph_recovery else {})})
     aborted = []
     worker_result = read(folder / 'worker-result.json', {})
     last = calls[-1] if calls else None
-    if final and worker_result.get('interrupted') and last and not last['complete'] and last['response']:
+    if (final and worker_result.get('interrupted') and last and not last['complete'] and last['response']
+            and not is_summary_request(last.get('body'))):   # an unfinished compaction summary is no agent turn
         # The proxy flushes streamed bytes before Pi has the whole response; keep
         # that last unfinished response even if Pi died before writing it.
         events = sse_events(last['response'])
@@ -257,12 +306,13 @@ def export_one(campaign, folder, serializer):
             segment['tokens'] = 0
             continue
         rendered = serializer.render([system] + [x['message'] for x in segment['messages']], tools)
-        if not rendered.startswith(header):
+        if rendered[:len(header)] != header:
             raise ValueError('Serialization header is not a stable prefix')
         counted = rendered if first_segment else rendered[len(header):]
         segment['tokens'] = serializer.count(counted)
         segment['repeated_system_and_schema_tokens_excluded'] = 0 if first_segment else serializer.count(header)
-        segment['serialized_sha256'] = hashlib.sha256(counted.encode()).hexdigest()
+        encoded = counted.encode() if isinstance(counted, str) else json.dumps(counted, separators=(',', ':')).encode()
+        segment['serialized_sha256'] = hashlib.sha256(encoded).hexdigest()
         total += segment['tokens']
         first_segment = False
     result = harbor_result(folder)

@@ -27,6 +27,8 @@ import traceback
 from collections import Counter, defaultdict
 from pathlib import Path
 
+from tbshared import runpack   # a finished round may be packed whole (#706): never bound into again
+
 from ..common import ROOT, frozen_checkout
 from . import decon, http as http_mod, manifest as manifest_mod, prompts as P, store
 from .license import classify
@@ -900,6 +902,8 @@ def main():
     p.add_argument('--only', help='file of spec ids to export (default: every bound spec)')
     p.add_argument('--force', action='store_true')
     a = ap.parse_args()
+    if getattr(a, 'round', None):   # run/submit --round and export write into the round (bind/, assets/, specs.jsonl)
+        runpack.refuse_packed(ROOT / 'rounds' / a.round, f'bind {a.op} (it writes into the round)')
     if a.op == 'run':
         asyncio.run(Binder(a).stream() if a.round else Binder(a).run())
     elif a.op == 'submit':

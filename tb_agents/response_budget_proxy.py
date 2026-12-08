@@ -126,9 +126,30 @@ def main():
     async def cleanup(app):
         await session.close()
 
+    local_tok = None
+
     async def detokenize(model, tokens, headers):
         """The text of raw token IDs from the backend, with one bounded retry (DETOKENIZE_TRIES): a single slow or
-        failed /detokenize under load must not end the session's accounting for good."""
+        failed /detokenize under load must not end the session's accounting for good.
+
+        Under the opt-in 'teacher_headroom', with the teacher's tokenizer.json in PI_CONTEXT_TOKENIZER (DeepSeek's
+        registry sets it for the context guard), the IDs are decoded here instead (m5ds #578, 11-21): a DeepSeek
+        server's 4 single-threaded API servers, saturated by Pi chat requests, let /detokenize queue past its timeout
+        (~58% of Pi attempts became response_budget_accounting infra at ~800 sessions per server). The text equals the
+        server's (/detokenize = tokenizer.decode with skip_special_tokens False; 714/714 DeepSeek turns identical); it
+        feeds the open-call check, the truncated-call decision and the truncated-call path. Without the key, or without
+        the tokenizer, nothing changes. A load or decode failure is the usual accounting error (ValueError)."""
+        nonlocal local_tok
+        path = os.environ.get('PI_CONTEXT_TOKENIZER')
+        if p.get('teacher_headroom') and path:
+            try:
+                if local_tok is None:
+                    from tokenizers import Tokenizer
+                    local_tok = Tokenizer.from_file(path)
+                    log({'detokenize': 'local', 'tokenizer': path})
+                return local_tok.decode(tokens, skip_special_tokens=False)
+            except Exception as e:   # noqa: BLE001  (-> the handler's accounting-error path)
+                raise ValueError(f'local detokenize ({path}): {type(e).__name__}: {e}') from e
         error = None
         for attempt in range(DETOKENIZE_TRIES):
             if attempt:
@@ -255,7 +276,7 @@ def main():
             payload['messages'] = B.replace_continue(payload['messages'])
             # Replay executes the prefix's real tools in a fresh sandbox. Remap volatile IDs.
             if replay and turn < len(turns):
-                from aa_evals.automationbench.pi.replay import align, remap
+                from tb_agents.replay_ids import align, remap
                 actual = [m for m in payload['messages'] if m['role'] == 'tool']
                 expected = [m for m in replay['messages'] if m['role'] == 'tool']
                 for n in range(checked_tools, min(len(actual), len(expected))):
@@ -283,7 +304,7 @@ def main():
                 accounting = {'charged_tokens': int(saved.get('charge', len(ids))), 'native_tokens': 0, 'replayed': True}
             else:
                 asked=[int(payload[k])for k in ('max_tokens','max_completion_tokens')if payload.get(k)is not None]
-                requested = max(1, min(asked+[cap,16384]))
+                requested = max(1, min(asked+[B.teacher_request(cap, p),16384]))
                 payload['max_tokens'] = requested
                 payload.pop('max_completion_tokens', None)
                 payload['stream'] = False
@@ -308,7 +329,7 @@ def main():
                     completion, at_clamp = None, False
                     open_call = len(tokens) >= requested and unfinished_tool(canonical_text(text))
                     if (os.environ.get('PI_RESPONSE_COMPLETE_TOOL_AT_WARNING', '1') != '0' and open_call
-                            and used < p['warn_after_response_tokens'] and requested == cap):
+                            and used < p['warn_after_response_tokens'] and requested == B.teacher_request(cap, p)):
                         completion = await complete_open_call(payload, tokens, text, headers)
                     elif (os.environ.get('PI_RESPONSE_COMPLETE_TOOL_AT_CLAMP', '1') != '0' and open_call
                             and requested < min(cap, PER_RESPONSE_CAP)):
@@ -317,7 +338,10 @@ def main():
                                                                         CLAMP_COMPLETION_ROOM), True
                     if at_clamp and completion.get('result') is not None:
                         result = completion['result']
-                        accounting = process_output(result, completion['text'], cap, len(completion['ids']), p,
+                        # headroom: the stop string bounded the completion, not the teacher's limit (requested > its
+                        # length); without the key exactly as before
+                        accounting = process_output(result, completion['text'], cap,
+                                                    len(completion['ids']) + bool(p.get('teacher_headroom')), p,
                                                     payload.get('tools'))
                         accounting['clamp_tool_completion'] = {
                             **{k: v for k, v in completion.items() if k not in ('result', 'ids', 'text')},
@@ -329,7 +353,8 @@ def main():
                             accounting['charged_tokens'] += completion.get('extra_native_tokens', 0)   # never refund
                     elif completion is not None and completion.get('result') is not None:
                         result = completion['result']
-                        accounting = process_output(result, completion['text'], 10 ** 9, len(completion['ids']), p,
+                        accounting = process_output(result, completion['text'], 10 ** 9,
+                                                    len(completion['ids']) + bool(p.get('teacher_headroom')), p,
                                                     payload.get('tools'))
                         # Charge only up to the warning threshold; the completed call is free.
                         accounting['warning_tool_completion'] = {
@@ -337,7 +362,8 @@ def main():
                             'executed': True, 'charged': False, 'generated_tokens': accounting['charged_tokens']}
                         accounting['charged_tokens'] = cap
                     else:
-                        accounting = process_output(result, text, cap, requested, p, payload.get('tools'))
+                        accounting = process_output(result, text, cap, requested, p, payload.get('tools'),
+                                                    at_warning=used < p['warn_after_response_tokens'])
                         if completion is not None:
                             accounting['clamp_tool_completion' if at_clamp else 'warning_tool_completion'] = {
                                 **{k: v for k, v in completion.items() if k not in ('result', 'ids', 'text')},
